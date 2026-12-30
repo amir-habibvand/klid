@@ -1,0 +1,6 @@
+{
+  "name": "klid",
+  "compatibility_date": "2026-12-30",
+  "assets": { "directory": "./site" },
+  "routes": [{ "pattern": "klid.amirhabibvand.dev", "custom_domain": true }]
+}

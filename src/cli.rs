@@ -1,0 +1,406 @@
+//! The command line.
+use crate::{
+    agent::{self, Answer, Ask},
+    clipboard, config::{self, Config}, generate, login,
+    vault::{Field, Info, Reply, Request, Values, Vault},
+};
+use anyhow::{Context, Result, bail};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::io::{IsTerminal, Write};
+use zeroize::Zeroizing;
+
+/// A keyboard-first password manager.
+///
+/// Entries are found by any words from their title, user name, URL or group.
+#[derive(Parser)]
+#[command(name = "klid", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create the vault
+    Init,
+    /// Add an entry; asks for the password unless one is generated
+    Add {
+        title: String,
+        #[command(flatten)]
+        values: ValueArgs,
+    },
+    /// List entries, or search them
+    #[command(visible_alias = "ls")]
+    List {
+        query: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy the password, which is cleared from the clipboard after a while
+    #[command(visible_alias = "cp")]
+    Copy {
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[command(flatten)]
+        field: FieldArgs,
+    },
+    /// Print the password, for scripts
+    Get {
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[command(flatten)]
+        field: FieldArgs,
+    },
+    /// Print the one-time code
+    Otp {
+        #[arg(required = true)]
+        query: Vec<String>,
+    },
+    /// Show an entry without its secrets
+    Show {
+        #[arg(required = true)]
+        query: Vec<String>,
+    },
+    /// Change an entry
+    Edit {
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[arg(long)]
+        title: Option<String>,
+        /// Ask for a new password
+        #[arg(short, long, conflicts_with = "generate")]
+        password: bool,
+        #[command(flatten)]
+        values: ValueArgs,
+    },
+    /// Move an entry to the recycle bin
+    Rm {
+        #[arg(required = true)]
+        query: Vec<String>,
+    },
+    /// Print a random password
+    #[command(visible_alias = "gen")]
+    Generate {
+        #[arg(default_value_t = generate::LENGTH)]
+        length: usize,
+        /// Only letters and digits
+        #[arg(long)]
+        no_symbols: bool,
+    },
+    /// Change the master password
+    Passwd,
+    /// Start Klid in the menu bar, for the hotkey and to keep the vault unlocked
+    Start,
+    /// Quit the menu bar app
+    Stop,
+    /// Unlock the vault in the running app
+    Unlock,
+    /// Lock the vault in the running app
+    Lock,
+    /// Open the search window of the running app
+    Open,
+    /// Show whether Klid is running and unlocked
+    Status,
+    /// Start Klid when you log in
+    Login { state: State },
+    /// Print the path of the settings file, creating it if needed
+    Config,
+    /// Print a script that completes commands with Tab in your shell
+    Completions { shell: clap_complete::Shell },
+    /// Run the app in the foreground
+    #[command(hide = true)]
+    App,
+    #[command(hide = true)]
+    ClearClipboard { change: isize, seconds: u64 },
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum State {
+    On,
+    Off,
+}
+
+#[derive(Args)]
+struct ValueArgs {
+    #[arg(short, long)]
+    user: Option<String>,
+    #[arg(long)]
+    url: Option<String>,
+    #[arg(long)]
+    notes: Option<String>,
+    /// Ask for a one-time code secret or otpauth:// link
+    #[arg(long)]
+    otp: bool,
+    /// Generate the password, with this many characters
+    #[arg(short, long, value_name = "LENGTH", num_args = 0..=1, default_missing_value = "20")]
+    generate: Option<usize>,
+    /// Generate only letters and digits
+    #[arg(long, requires = "generate")]
+    no_symbols: bool,
+}
+
+#[derive(Args)]
+#[group(multiple = false)]
+struct FieldArgs {
+    /// The user name instead
+    #[arg(short, long)]
+    user: bool,
+    /// The one-time code instead
+    #[arg(short, long)]
+    otp: bool,
+    /// The URL instead
+    #[arg(long)]
+    url: bool,
+    /// The notes instead
+    #[arg(long)]
+    notes: bool,
+}
+
+impl FieldArgs {
+    fn field(&self) -> (Field, &'static str) {
+        match self {
+            _ if self.user => (Field::Username, "user name"),
+            _ if self.otp => (Field::Otp, "one-time code"),
+            _ if self.url => (Field::Url, "URL"),
+            _ if self.notes => (Field::Notes, "notes"),
+            _ => (Field::Password, "password"),
+        }
+    }
+}
+
+/// Reads a secret without showing it. Without a terminal, it is the next line of the input.
+fn secret(prompt: &str) -> Result<Zeroizing<String>> {
+    let text = if std::io::stdin().is_terminal() {
+        Zeroizing::new(rpassword::prompt_password(format!("{prompt}: "))?)
+    } else {
+        let mut line = Zeroizing::new(String::new());
+        std::io::stdin().read_line(&mut line)?;
+        Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string())
+    };
+    if text.is_empty() {
+        bail!("{} is empty", prompt.to_lowercase());
+    }
+    Ok(text)
+}
+
+fn new_secret(prompt: &str) -> Result<Zeroizing<String>> {
+    let first = secret(prompt)?;
+    if std::io::stdin().is_terminal() && secret("The same again")? != first {
+        bail!("the two are not the same");
+    }
+    Ok(first)
+}
+
+fn new_master() -> Result<Zeroizing<String>> {
+    let p = new_secret("New master password")?;
+    if p.chars().count() < 10 {
+        bail!("use at least 10 characters; four or more random words work well");
+    }
+    Ok(p)
+}
+
+/// The unlocked vault: in the running app if there is one, or else in this process.
+enum Session {
+    App,
+    Here(Box<Vault>),
+}
+
+impl Session {
+    fn open() -> Result<Session> {
+        match agent::ask(&Ask::Locked)? {
+            Some(Answer::Locked(false)) => Ok(Session::App),
+            Some(_) => {
+                agent::ask(&Ask::Unlock(secret("Master password")?.to_string()))?;
+                Ok(Session::App)
+            }
+            None => Ok(Session::Here(Box::new(open_here()?))),
+        }
+    }
+
+    fn run(&mut self, request: Request) -> Result<Reply> {
+        match self {
+            Session::Here(v) => v.run(request),
+            Session::App => match agent::ask(&Ask::Run(request))? {
+                Some(Answer::Reply(r)) => Ok(r),
+                _ => bail!("Klid stopped running"),
+            },
+        }
+    }
+
+    fn entry(&mut self, request: Request) -> Result<Info> {
+        match self.run(request)? {
+            Reply::Entry(i) => Ok(i),
+            _ => bail!("unexpected answer"),
+        }
+    }
+
+    fn text(&mut self, request: Request) -> Result<Zeroizing<String>> {
+        match self.run(request)? {
+            Reply::Text(t) => Ok(Zeroizing::new(t)),
+            _ => bail!("unexpected answer"),
+        }
+    }
+}
+
+fn open_here() -> Result<Vault> {
+    let path = Config::load()?.vault_path()?;
+    if !path.exists() {
+        bail!("there is no vault at {}; create one with `klid init`", path.display());
+    }
+    Vault::open(&path, secret("Master password")?)
+}
+
+/// Asks the running app, or fails if it is not running.
+fn app(ask: Ask) -> Result<Answer> {
+    agent::ask(&ask)?.context("Klid is not running; start it with `klid start`")
+}
+
+impl ValueArgs {
+    /// Asks for what is secret, because arguments end up in the shell's history.
+    fn values(self, title: Option<String>, ask_password: bool) -> Result<Values> {
+        let password = match self.generate {
+            Some(length) => Some(generate::password(length, !self.no_symbols)?.to_string()),
+            None if ask_password => Some(new_secret("Password")?.to_string()),
+            None => None,
+        };
+        let otp = if self.otp { Some(secret("One-time code secret")?.to_string()) } else { None };
+        Ok(Values { title, username: self.user, password, url: self.url, notes: self.notes, otp })
+    }
+}
+
+/// Prints a line. A closed pipe, as in `klid ls | head -1`, is not an error.
+fn print(text: &str) -> Result<()> {
+    match writeln!(std::io::stdout(), "{text}") {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Entries can come from other programs, so keep control characters away from the terminal.
+fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn table(entries: &[Info]) -> Result<()> {
+    let width = |f: fn(&Info) -> &String| entries.iter().map(|i| clean(f(i)).chars().count()).max().unwrap_or(0).min(40);
+    let (a, b) = (width(|i| &i.title), width(|i| &i.username));
+    for i in entries {
+        let line = format!("{:a$}  {:b$}  {}", clean(&i.title), clean(&i.username), clean(&i.url));
+        print(line.trim_end())?;
+    }
+    Ok(())
+}
+
+pub fn main() -> Result<()> {
+    // A crash must not write the vault to a file.
+    let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
+
+    // Opening Klid.app runs it without arguments.
+    let in_app = std::env::args_os().len() == 1 && std::env::current_exe().is_ok_and(|e| e.ends_with("Klid.app/Contents/MacOS/Klid"));
+    if in_app && !std::io::stdin().is_terminal() {
+        return crate::app::run();
+    }
+    match Cli::parse().command {
+        Cmd::Init => {
+            let path = Config::load()?.vault_path()?;
+            if path.exists() {
+                bail!("{} already exists", path.display());
+            }
+            if std::io::stdin().is_terminal() {
+                eprintln!("The master password opens the vault. Nobody can recover it if you forget it.");
+            }
+            Vault::create(&path, &new_master()?)?;
+            print(&format!("Created {}", path.display()))?;
+        }
+        Cmd::Add { title, values } => {
+            let mut s = Session::open()?;
+            let v = values.values(Some(title), true)?;
+            let i = s.entry(Request::Add(v))?;
+            print(&format!("Added {}", clean(&i.title)))?;
+        }
+        Cmd::List { query, json } => match Session::open()?.run(Request::List(query.join(" ")))? {
+            Reply::Entries(e) if json => print(&serde_json::to_string_pretty(&e)?)?,
+            Reply::Entries(e) => table(&e)?,
+            _ => bail!("unexpected answer"),
+        },
+        Cmd::Copy { query, field } => {
+            let (field, name) = field.field();
+            let (mut s, query) = (Session::open()?, query.join(" "));
+            let title = s.entry(Request::Show(query.clone()))?.title;
+            let seconds = Config::load()?.clear_after;
+            clipboard::copy(&s.text(Request::Get(query, field))?, seconds)?;
+            let end = if seconds > 0 { format!("; it is cleared in {seconds} seconds") } else { String::new() };
+            print(&format!("Copied the {name} of {}{end}", clean(&title)))?;
+        }
+        Cmd::Get { query, field } => print(&Session::open()?.text(Request::Get(query.join(" "), field.field().0))?)?,
+        Cmd::Otp { query } => print(&Session::open()?.text(Request::Get(query.join(" "), Field::Otp))?)?,
+        Cmd::Show { query } => {
+            let i = Session::open()?.entry(Request::Show(query.join(" ")))?;
+            let otp = if i.otp { "yes" } else { "" }.to_string();
+            for (name, value) in [("Title", &i.title), ("User", &i.username), ("URL", &i.url), ("Group", &i.group), ("Codes", &otp), ("Notes", &i.notes)] {
+                if !value.is_empty() {
+                    let lines: Vec<_> = value.lines().map(clean).collect();
+                    print(&format!("{name:6} {}", lines.join("\n       ")))?;
+                }
+            }
+        }
+        Cmd::Edit { query, title, password, values } => {
+            let nothing = title.is_none() && !password && !values.otp && values.generate.is_none();
+            if nothing && values.user.is_none() && values.url.is_none() && values.notes.is_none() {
+                bail!("say what to change, for example --password; see `klid edit --help`");
+            }
+            let (mut s, query) = (Session::open()?, query.join(" "));
+            // Fails before asking for anything if the entry is not clear.
+            let i = s.entry(Request::Show(query.clone()))?;
+            let v = values.values(title, password)?;
+            s.entry(Request::Edit(query, v))?;
+            print(&format!("Changed {}", clean(&i.title)))?;
+        }
+        Cmd::Rm { query } => {
+            let i = Session::open()?.entry(Request::Remove(query.join(" ")))?;
+            print(&format!("Moved {} to the recycle bin", clean(format!("{} {}", i.title, i.username).trim_end())))?;
+        }
+        Cmd::Generate { length, no_symbols } => print(&generate::password(length, !no_symbols)?)?,
+        Cmd::Passwd => {
+            let mut v = open_here()?;
+            v.change_password(new_master()?)?;
+            agent::ask(&Ask::Lock)?;
+            print("Changed the master password. The .bak file next to the vault still opens with the old one until the next change.")?;
+        }
+        Cmd::Start => {
+            let ok = std::process::Command::new("/usr/bin/open").arg("-g").arg(login::bundle()?).status()?.success();
+            if !ok {
+                bail!("macOS could not open Klid.app");
+            }
+        }
+        Cmd::Stop => drop(app(Ask::Quit)?),
+        Cmd::Unlock => {
+            if let Answer::Locked(true) = app(Ask::Locked)? {
+                app(Ask::Unlock(secret("Master password")?.to_string()))?;
+            }
+        }
+        Cmd::Lock => drop(app(Ask::Lock)?),
+        Cmd::Open => drop(app(Ask::Show)?),
+        Cmd::Status => {
+            print(match agent::ask(&Ask::Locked)? {
+                Some(Answer::Locked(false)) => "Running, unlocked",
+                Some(_) => "Running, locked",
+                None => "Not running",
+            })?;
+            print(&format!("Vault: {}", Config::load()?.vault_path()?.display()))?;
+        }
+        Cmd::Login { state } => login::set(matches!(state, State::On))?,
+        Cmd::Config => {
+            let path = config::path()?;
+            if !path.exists() {
+                std::fs::write(&path, config::DEFAULT)?;
+            }
+            print(&path.display().to_string())?;
+        }
+        Cmd::Completions { shell } => clap_complete::generate(shell, &mut Cli::command(), "klid", &mut std::io::stdout()),
+        Cmd::App => crate::app::run()?,
+        Cmd::ClearClipboard { change, seconds } => clipboard::clear_later(change, seconds),
+    }
+    Ok(())
+}

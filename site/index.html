@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klid: a keyboard-first password manager for Mac</title>
+<meta name="description" content="Klid keeps your passwords in an encrypted file on your Mac and finds them from the keyboard or the terminal. Free and open source.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://klid.amirhabibvand.dev/">
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Klid: a keyboard-first password manager for Mac">
+<meta property="og:description" content="Finds your passwords from the keyboard or the terminal, and keeps them on your Mac.">
+<meta property="og:url" content="https://klid.amirhabibvand.dev/">
+<meta property="og:image" content="https://klid.amirhabibvand.dev/dark.png">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+<header class="wrap">
+  <a class="brand" href="/"><img src="icon.png" alt="" width="36" height="36">Klid</a>
+  <a href="https://github.com/amir-habibvand/klid">Source on GitHub</a>
+</header>
+
+<main>
+  <section class="hero wrap">
+    <h1>Your passwords, a few keystrokes away.</h1>
+    <p class="lead">Klid is a password manager for Mac. It keeps your passwords in an encrypted file, and finds them from the keyboard or the terminal.</p>
+    <ol class="steps">
+      <li><span class="keys"><kbd aria-label="Control">⌃</kbd><kbd aria-label="Shift">⇧</kbd><kbd>K</kbd></span> Open it anywhere</li>
+      <li><span class="keys"><kbd class="wide">a few letters</kbd></span> Find the entry</li>
+      <li><span class="keys"><kbd aria-label="Return">↩</kbd></span> Copy the password</li>
+    </ol>
+    <picture>
+      <source srcset="dark.png" media="(prefers-color-scheme: dark)">
+      <img class="shot" src="light.png" width="1240" height="800" alt="The Klid window: a search field above a list of entries, each with a title, a user name and a site.">
+    </picture>
+  </section>
+
+  <section class="wrap" id="install">
+    <h2>Install</h2>
+    <p>With <a href="https://brew.sh">Homebrew</a>, on macOS 14 or later:</p>
+    <div class="command">
+      <pre><code id="command">brew install amir-habibvand/tap/klid
+klid init
+klid start</code></pre>
+      <button type="button" id="copy" hidden>Copy</button>
+    </div>
+    <p class="small">Homebrew builds Klid from source, so the first install takes a few minutes. <code>klid init</code> asks you to choose a master password. Nobody can recover it if you forget it.</p>
+    <p class="small"><strong>Klid is new and nobody has audited it.</strong> Keep a second copy of your passwords somewhere else.</p>
+  </section>
+
+  <section class="wrap">
+    <h2>Made for the terminal</h2>
+    <p>Add, find and change entries with the <code>klid</code> command.</p>
+    <pre class="term"><code><span># generate a password for a new account</span>
+klid add GitHub -u ada --url https://github.com -g
+
+<span># copy it, or its one-time code</span>
+klid copy github
+klid copy github --otp
+
+<span># use it in a script</span>
+klid get github</code></pre>
+  </section>
+
+  <section class="wrap">
+    <h2>Yours to keep</h2>
+    <ul class="list">
+      <li><strong>No account, no network.</strong> Klid never connects to anything. Your vault is a file on your Mac.</li>
+      <li><strong>An open format.</strong> The vault is a KeePass file, so KeePassXC and other apps can open it too.</li>
+      <li><strong>The clipboard forgets.</strong> Copied passwords are cleared after 30 seconds, and clipboard managers such as <a href="https://pst.amirhabibvand.dev/">Pst</a> are told to skip them.</li>
+      <li><strong>Locks itself.</strong> After 10 minutes without use, when the screen locks, and when your Mac sleeps.</li>
+      <li><strong>Careful with your file.</strong> Every save is read back and checked before it replaces the vault, and the previous version is kept.</li>
+    </ul>
+  </section>
+
+  <section class="wrap">
+    <h2>Good to know</h2>
+    <p class="small">While the vault is unlocked, any program running under your account can ask Klid for passwords, as with <code>ssh-agent</code>. Touch ID, autofill and importing are not supported yet.</p>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Free software under the <a href="https://github.com/amir-habibvand/klid/blob/main/LICENSE">GPL-3.0</a>. Found a problem? <a href="https://github.com/amir-habibvand/klid/issues">Report it</a>.</p>
+  <p>Like my open-source work? <a href="https://github.com/sponsors/amir-habibvand">Sponsor me on GitHub</a>.</p>
+  <p>This page sets no cookies and tracks nothing.</p>
+</footer>
+<script src="copy.js"></script>
+</body>
+</html>

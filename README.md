@@ -1,0 +1,90 @@
+# Klid
+
+A keyboard-first password manager for macOS 14 and later, written in Rust. *Klid* is short for *kelid*, Persian for "key".
+
+Press <kbd>⌃⇧K</kbd>, type a few letters, press <kbd>↩</kbd>, and paste with <kbd>⌘V</kbd>. Everything else happens on the command line.
+
+**Klid is new and nobody has audited it.** Keep a second copy of your passwords somewhere else.
+
+<picture>
+  <source srcset="site/dark.png" media="(prefers-color-scheme: dark)">
+  <img src="site/light.png" width="620" alt="The Klid window: a search field above a list of entries">
+</picture>
+
+## Install
+
+```sh
+brew install amir-habibvand/tap/klid
+klid init
+klid start
+```
+
+`klid init` creates the vault and asks you to choose its master password. Nobody can recover it if you forget it.
+
+Or build it yourself with Rust and Apple's command line tools: `scripts/bundle.sh`, then move `dist/Klid.app` to Applications.
+
+## Command line
+
+```sh
+klid add GitHub -u ann --url https://github.com   # asks for the password
+klid add GitLab -u ann -g                         # generates one
+klid ls git
+klid copy github          # cleared from the clipboard after 30 seconds
+klid copy github --user
+klid copy github --otp
+klid get github           # prints it, for scripts
+klid edit github --password
+klid edit github --otp    # asks for the secret or otpauth:// link
+klid rm github            # moves it to the recycle bin
+klid generate 32
+klid passwd               # changes the master password
+klid --help
+```
+
+Any words from the title, user name, URL or group find an entry. If several match, Klid lists them instead of guessing.
+
+While the app runs, it keeps the vault unlocked, so commands don't ask for the master password each time. Without the app, every command asks. When the input is not a terminal, secrets are read from it, one per line, with the master password first.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| <kbd>⌃⇧K</kbd> | Open or close the search window |
+| <kbd>↩</kbd> or <kbd>⌘1</kbd>–<kbd>⌘9</kbd> | Copy the password |
+| <kbd>⌘U</kbd> / <kbd>⌘T</kbd> | Copy the user name / one-time code |
+| <kbd>⌘O</kbd> | Open the site |
+| <kbd>⌘L</kbd> | Lock |
+
+## Settings
+
+`klid config` prints the path of the settings file: the vault's location, the hotkey, and the times until the clipboard is cleared and the vault locks. To use an existing KeePass file, set `vault` there.
+
+## Security
+
+- The vault is a KeePass file (KDBX 4), so KeePassXC and other apps can open it. New vaults use Argon2id with 128 MiB and AES-256.
+- Every save is read back and compared before it replaces the vault, and the previous version stays next to it as `.bak`.
+- The vault locks after 10 minutes without use, when the screen locks, and when the Mac sleeps.
+- Copies are marked confidential, so clipboard managers such as [Pst](https://github.com/amir-habibvand/pst) skip them, and stay off your other devices.
+- **While the vault is unlocked, any program running as you can ask for passwords**, as with `ssh-agent`. Quit the app or lock the vault to prevent that.
+- Secrets are wiped from memory where possible, but not everywhere.
+- Klid makes no network connections.
+- Found a security problem? See [SECURITY.md](SECURITY.md).
+
+Not supported yet: key files, hardware keys, Touch ID, autofill and importing.
+
+## Development
+
+```sh
+cargo test
+KLID_DIR=/tmp/klid KLID_PASTEBOARD=test cargo run -- app   # separate vault and clipboard
+```
+
+The website is the `site` folder, plain HTML without a build step. Cloudflare Workers publishes it to <https://klid.amirhabibvand.dev>.
+
+## Support
+
+Klid is free, and stays free. If you'd like to support my open-source work, you can [sponsor me on GitHub](https://github.com/sponsors/amir-habibvand).
+
+## License
+
+Copyright © 2026 amir-habibvand. Klid is free software under the [GNU General Public License, version 3](LICENSE). It comes with no warranty.
