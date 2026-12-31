@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-app="klid">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17,12 +17,15 @@
 <meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
+<div class="top">
 <header class="wrap">
   <a class="brand" href="/"><img src="icon.png" alt="" width="36" height="36">Klid</a>
-  <a href="https://github.com/amir-habibvand/klid">Source on GitHub</a>
+  <nav>
+    <a href="https://github.com/amir-habibvand/klid/releases">What’s new</a>
+    <a href="https://github.com/amir-habibvand/klid">GitHub</a>
+  </nav>
 </header>
 
-<main>
   <section class="hero wrap">
     <h1>Your passwords, a few keystrokes away.</h1>
     <p class="lead">Klid is a password manager for Mac. It keeps your passwords in an encrypted file, and finds them from the keyboard or the terminal.</p>
@@ -36,7 +39,9 @@
       <img class="shot" src="light.png" width="1240" height="800" alt="The Klid window: a search field above a list of entries, each with a title, a user name and a site.">
     </picture>
   </section>
+</div>
 
+<main>
   <section class="wrap" id="install">
     <h2>Install</h2>
     <p>With <a href="https://brew.sh">Homebrew</a>, on macOS 14 or later:</p>
@@ -66,7 +71,14 @@ klid run --env GITHUB_TOKEN=github -- gh repo list</code></pre>
 
   <section class="wrap" id="agents">
     <h2>Works with AI agents, on your terms</h2>
-    <p>Claude Code, Codex, Cursor and other agents that can run commands can use a password without seeing it. Klid asks you first, every time, and shows what is asking. This skill teaches them how:</p>
+    <p>Claude Code, Codex, Cursor and other agents that can run commands can use a password without seeing it. Klid asks you first, every time, and shows what is asking. No answer within a minute counts as no.</p>
+    <div class="ask" role="img" aria-label="Klid’s question: Allow a program to read the password of GitHub? It shows the command and what started it, with the buttons Deny and Allow Once.">
+      <p><strong>Allow a program to read the password of “GitHub” (ada)?</strong></p>
+      <p class="small">Command: klid run --env GITHUB_TOKEN=github -- gh repo list<br>Started by: zsh ← claude ← zsh</p>
+      <p class="small">Return denies, ⌘Y allows.</p>
+      <div><span>Deny</span><span>Allow Once</span></div>
+    </div>
+    <p>This skill teaches agents how to use Klid:</p>
     <pre class="term"><code>klid skill install</code></pre>
     <p class="small">A command that gets a password could still print it, so read the command before you allow it.</p>
   </section>
@@ -89,7 +101,7 @@ klid run --env GITHUB_TOKEN=github -- gh repo list</code></pre>
 </main>
 
 <footer class="wrap">
-  <p>Klid is made by <a href="https://amirhabibvand.dev/">Amir Habibvand</a>.</p>
+  <p>Klid is made by <a href="https://amirhabibvand.dev/">Amir Habibvand</a>, who also makes <a href="https://pst.amirhabibvand.dev/">Pst</a>, a clipboard manager, and <a href="https://fnd.amirhabibvand.dev/">Fnd</a>, a file search.</p>
   <p>Free software under the <a href="https://github.com/amir-habibvand/klid/blob/main/LICENSE">GPL-3.0</a>. Found a problem? <a href="https://github.com/amir-habibvand/klid/issues">Report it</a>.</p>
   <p>Like my open-source work? <a href="https://github.com/sponsors/amir-habibvand">Sponsor me on GitHub</a>.</p>
   <p>This page sets no cookies and tracks nothing.</p>
