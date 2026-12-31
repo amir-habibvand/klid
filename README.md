@@ -103,7 +103,9 @@ cargo test
 KLID_DIR=/tmp/klid KLID_PASTEBOARD=test cargo run -- app   # separate vault and clipboard
 ```
 
-The website is the `site` folder, plain HTML without a build step. Cloudflare Workers publishes it to <https://klid.amirhabibvand.dev>.
+The website is the `site` folder, plain HTML without a build step. Cloudflare publishes it to <https://klid.amirhabibvand.dev> from the `release` branch, which moves with each release.
+
+To release a new version, write what changed below "Unreleased" in [CHANGELOG.md](CHANGELOG.md), push it, and start the **Release** workflow on GitHub or with `gh workflow run release.yml -f bump=patch`. Add `-f dry_run=true` to try it first. If it stops halfway, choose **Re-run failed jobs**.
 
 ## Support
 
