@@ -21,9 +21,30 @@ klid start
 
 `klid init` creates the vault and asks you to choose its master password. You can also do that in the window. Nobody can recover it if you forget it.
 
-Homebrew installs a ready-made build on Macs with Apple silicon and macOS 15 or later. On other Macs, it builds Klid from source. That takes a few minutes, and much longer on Intel Macs.
+Homebrew installs a ready-made build on Macs with Apple silicon and macOS 15 or later. On other Macs, it builds Klid from source. That takes a few minutes, and much longer on Intel Macs. You can also [build it yourself](#build-it-yourself).
 
-To compile it yourself, use `brew install --build-from-source amir-habibvand/tap/klid`. Without Homebrew, you need Rust and Apple's command line tools: run `scripts/bundle.sh`, then move `dist/Klid.app` to Applications.
+### Build it yourself
+
+With Homebrew, which also installs what is needed to compile it:
+
+```sh
+brew install --build-from-source amir-habibvand/tap/klid
+```
+
+Without Homebrew, you need [Rust](https://rustup.rs) and Apple's command line tools (`xcode-select --install`):
+
+```sh
+git clone https://github.com/amir-habibvand/klid.git
+cd klid
+scripts/bundle.sh
+```
+
+Then move `dist/Klid.app` to Applications. For the `klid` command, link to the program inside the app from a folder in your `PATH`:
+
+```sh
+sudo mkdir -p /usr/local/bin
+sudo ln -s /Applications/Klid.app/Contents/MacOS/Klid /usr/local/bin/klid
+```
 
 ## Command line
 
