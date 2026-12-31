@@ -1,6 +1,6 @@
 //! Copies secrets, and clears them again.
-use anyhow::{Result, bail};
-use objc2::rc::Retained;
+use anyhow::{Context, Result, bail};
+use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::{
@@ -19,32 +19,48 @@ fn board() -> Retained<NSPasteboard> {
 }
 
 /// Copies a secret and arranges for it to be cleared after some seconds.
-pub fn copy(text: &str, clear_after: u64) -> Result<()> {
+/// `stays` says whether this process goes on running, and could clear it by itself.
+pub fn copy(text: &str, clear_after: u64, stays: bool) -> Result<()> {
+    let item = NSPasteboardItem::new();
+    let mut ok = item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    // Tells clipboard managers, such as Pst, not to record it (nspasteboard.org).
+    // All types go on the clipboard in one step, so that nobody sees the text without them.
+    for t in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+        ok &= item.setData_forType(&NSData::new(), &NSString::from_str(t));
+    }
     let pb = board();
     // Keeps it off the user's other devices, which Universal Clipboard would send it to.
     pb.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
-    let mut ok = pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
-    // Tells clipboard managers, such as Pst, not to record it (nspasteboard.org).
-    for t in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
-        let t = NSString::from_str(t);
-        unsafe { pb.addTypes_owner(&NSArray::from_retained_slice(std::slice::from_ref(&t)), None) };
-        ok &= pb.setData_forType(Some(&NSData::new()), &t);
-    }
-    if !ok {
+    if !ok || !pb.writeObjects(&NSArray::from_retained_slice(&[ProtocolObject::from_retained(item)])) {
         pb.clearContents();
         bail!("the clipboard did not accept the text");
     }
     if clear_after > 0 {
-        // A separate process, because the command line ends right away. It gets no secret.
-        let mut child = Command::new(std::env::current_exe()?)
-            .args(["clear-clipboard", &pb.changeCount().to_string(), &clear_after.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
-        std::thread::spawn(move || child.wait());
+        let change = pb.changeCount();
+        match start_clearing(change, clear_after) {
+            Ok(()) => {}
+            // An upgrade can delete the program while the app is running.
+            Err(_) if stays => drop(std::thread::spawn(move || clear_later(change, clear_after))),
+            Err(e) => {
+                pb.clearContents();
+                return Err(e).context("nothing was copied, because it could not be cleared later");
+            }
+        }
     }
+    Ok(())
+}
+
+/// Clears the clipboard from a separate process, because the command line ends right away,
+/// and the app may quit before. It gets no secret.
+fn start_clearing(change: isize, seconds: u64) -> Result<()> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["clear-clipboard", &change.to_string(), &seconds.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
 

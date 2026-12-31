@@ -450,7 +450,7 @@ pub fn main() -> Result<()> {
             let (mut s, query) = (Session::open()?, query.join(" "));
             let title = s.entry(Request::Show(query.clone()))?.title;
             let seconds = Config::load()?.clear_after;
-            clipboard::copy(&s.text(Request::Get(query, field))?, seconds)?;
+            clipboard::copy(&s.text(Request::Get(query, field))?, seconds, false)?;
             let end = if seconds > 0 { format!("; it is cleared in {seconds} seconds") } else { String::new() };
             print(&format!("Copied the {name} of {}{end}", clean(&title)))?;
         }
@@ -508,6 +508,9 @@ pub fn main() -> Result<()> {
             let ok = std::process::Command::new("/usr/bin/open").arg("-g").arg(login::bundle()?).status()?.success();
             if !ok {
                 bail!("macOS could not open Klid.app");
+            }
+            if let (_, Some(p)) = Config::load_or_default() {
+                eprintln!("klid: {p}");
             }
         }
         Cmd::Stop => drop(app(Ask::Quit)?),

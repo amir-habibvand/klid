@@ -136,6 +136,34 @@ fn copies_are_cleared() {
     assert_eq!(paste(&k), "");
 }
 
+/// `brew upgrade` deletes the old program, while the app that runs it goes on.
+#[test]
+fn copies_are_cleared_after_an_upgrade() {
+    let k = Klid::new();
+    k.ok(&["add", "a"], &format!("{MASTER}\nsecret"));
+    std::fs::write(k.dir().join("config.toml"), "hotkey = \"none\"\nclear_after = 3").unwrap();
+    let old = k.dir().join("old");
+    std::fs::copy(env!("CARGO_BIN_EXE_klid"), &old).unwrap();
+    let mut app = Command::new(&old);
+    app.arg("app").env("KLID_DIR", k.dir()).env("KLID_PASTEBOARD", k.dir().file_name().unwrap()).env("KLID_PRESS", "36");
+    let mut app = app.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let wait = |done: &dyn Fn() -> bool| (0..100).any(|_| done() || { std::thread::sleep(Duration::from_millis(50)); false });
+    let started = wait(&|| k.dir().join("agent.sock").exists());
+    std::fs::remove_file(&old).unwrap();
+    let unlocked = started && k.run(&["unlock"], MASTER).is_ok();
+    // The windows of other tests can close this one before the key is pressed.
+    let copied = unlocked && (0..10).any(|_| {
+        let _ = k.run(&["open"], "");
+        std::thread::sleep(Duration::from_millis(900));
+        paste(&k) == "secret"
+    });
+    let cleared = wait(&|| paste(&k).is_empty());
+    let _ = k.run(&["stop"], "");
+    let _ = app.kill();
+    app.wait().unwrap();
+    assert!(copied && cleared, "copied: {copied}, cleared: {cleared}");
+}
+
 fn exit_code(k: &Klid, args: &[&str]) -> Option<i32> {
     k.command(args).stdin(Stdio::null()).output().unwrap().status.code()
 }
@@ -316,6 +344,29 @@ fn entries_can_be_edited_in_the_window() {
     assert_eq!(k.ok(&["ls"], MASTER).lines().count(), 2);
     window("gitlab", "51d", "");
     assert_eq!(k.ok(&["ls"], MASTER).lines().count(), 1);
+}
+
+#[test]
+fn starts_with_broken_settings() {
+    let k = Klid::new();
+    let settings = |text: &str| std::fs::write(k.dir().join("config.toml"), text).unwrap();
+    let other = k.dir().join("other.kdbx");
+    std::fs::rename(k.dir().join("vault.kdbx"), &other).unwrap();
+    // The vault is still found, and the rest are the defaults.
+    settings(&format!("vault = {other:?}\nlock_afer = 5"));
+    let out = in_window(&k, None, "", "", "");
+    assert!(out.contains("Using default settings") && out.contains("lock_afer"), "{out}");
+    let out = in_window(&k, Some(MASTER), "", "", "");
+    assert!(out.contains("Press ⌘N"), "{out}");
+    // Nothing says where the vault is, so Return does not offer to create another one.
+    settings("vault = ");
+    let out = in_window(&k, None, "", "36", &format!("{MASTER}|{MASTER}"));
+    assert!(out.contains("Using default settings"), "{out}");
+    assert!(!k.dir().join("vault.kdbx").exists());
+    // Resetting the settings keeps the vault.
+    settings(&format!("vault = {other:?}\nlock_afer = 5"));
+    k.ok(&["config", "reset"], "");
+    assert!(k.ok(&["config", "get", "vault"], "").ends_with("other.kdbx"));
 }
 
 #[test]

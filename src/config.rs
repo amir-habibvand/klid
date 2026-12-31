@@ -104,7 +104,7 @@ fn set_in(doc: &mut DocumentMut, key: &str, text: &str) -> Result<()> {
 /// Puts the default settings back, except for the vault's location, and returns where the old file was saved.
 pub fn reset() -> Result<PathBuf> {
     let path = file()?;
-    let vault = Config::load().ok().and_then(|c| c.vault);
+    let vault = Config::load_or_default().0.vault;
     let old = path.with_extension("toml.old");
     std::fs::copy(&path, &old)?;
     let mut doc: DocumentMut = DEFAULT.parse()?;
@@ -155,6 +155,18 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
+    }
+
+    /// The settings, or the defaults and what is wrong if the file cannot be used.
+    /// The vault's location is kept if it can be read, because no default can replace it.
+    pub fn load_or_default() -> (Config, Option<String>) {
+        let e = match Config::load() {
+            Ok(c) => return (c, None),
+            Err(e) => e,
+        };
+        let table = path().ok().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| t.parse::<toml::Table>().ok());
+        let vault = table.and_then(|t| Some(t.get("vault")?.as_str()?.to_owned()));
+        (Config { vault, ..Config::default() }, Some(format!("Using default settings: {e:#}")))
     }
 
     pub fn vault_path(&self) -> Result<PathBuf> {

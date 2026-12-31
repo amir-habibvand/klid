@@ -39,6 +39,8 @@ const PATIENCE: u64 = 60;
 pub struct State {
     agent: Arc<Agent>,
     config: RefCell<Config>,
+    /// Why the settings file could not be used.
+    problem: RefCell<Option<String>>,
     settings: OnceCell<Retained<Settings>>,
     rows: RefCell<Vec<Info>>,
     ui: OnceCell<Ui>,
@@ -212,13 +214,14 @@ pub fn run() -> Result<()> {
         // Another copy is running, so open its window instead.
         return agent::ask(&agent::Ask::Show).map(drop);
     }
-    let config = Config::load()?;
+    let (config, problem) = Config::load_or_default();
     let agent = Arc::new(Agent::new(&config)?);
     let (sender, events) = channel();
     agent::listen(agent.clone(), sender)?;
     let state = State {
         agent,
         config: RefCell::new(config),
+        problem: RefCell::new(problem),
         settings: OnceCell::new(),
         rows: RefCell::default(),
         ui: OnceCell::new(),
@@ -262,6 +265,9 @@ impl Delegate {
         self.icon("key.horizontal", "Klid");
         if let Err(e) = self.register_hotkey() {
             self.report(&format!("The hotkey does not work: {e:#}"));
+        }
+        if let Some(p) = &*s.problem.borrow() {
+            self.report(p);
         }
         let timer = unsafe { NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(POLL, self, sel!(tick:), None, true) };
         unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
@@ -366,6 +372,7 @@ impl Delegate {
     fn reset_settings(&self) -> Result<()> {
         let s = self.ivars();
         config::reset()?;
+        s.problem.replace(None);
         let new = Config { vault: s.config.borrow().vault.clone(), ..Config::default() };
         s.config.replace(new.clone());
         s.agent.configure(&new)?;
@@ -530,7 +537,8 @@ impl Delegate {
         ui.search.setHidden(locked);
         self.search();
         if locked {
-            self.status(if s.agent.exists() { LOCKED } else { NO_VAULT });
+            let problem = s.problem.borrow();
+            self.status(problem.as_deref().unwrap_or(if s.agent.exists() { LOCKED } else { NO_VAULT }));
         }
         self.focus();
     }
@@ -677,7 +685,7 @@ impl Delegate {
         let s = self.ivars();
         let done = || -> Result<()> {
             let Reply::Text(text) = s.agent.run(Request::GetId(i.id, field))? else { bail!("unexpected answer") };
-            clipboard::copy(&Zeroizing::new(text), s.config.borrow().clear_after)
+            clipboard::copy(&Zeroizing::new(text), s.config.borrow().clear_after, true)
         };
         match done() {
             Ok(()) => {
@@ -781,6 +789,10 @@ impl Delegate {
 
     fn create_vault(&self) {
         use form::Field::Secret;
+        if let Some(p) = &*self.ivars().problem.borrow() {
+            // The file may name a vault somewhere else, so a new one could be a mistake.
+            return self.status(p);
+        }
         self.hide();
         let detail = "The master password opens the vault. Nobody can recover it if you forget it. Four or more random words work well.";
         let empty = vec![Zeroizing::default(), Zeroizing::default()];
