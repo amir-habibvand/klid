@@ -2,7 +2,7 @@
 
 A keyboard-first password manager for macOS 14 and later, written in Rust. *Klid* is short for *kelid*, Persian for "key".
 
-Press <kbd>⌃⇧K</kbd>, type a few letters, press <kbd>↩</kbd>, and paste with <kbd>⌘V</kbd>. Everything else happens on the command line.
+Press <kbd>⌃⇧K</kbd>, type a few letters, press <kbd>↩</kbd>, and paste with <kbd>⌘V</kbd>. Everything can be done in the window or on the command line.
 
 **Klid is new and nobody has audited it.** Keep a second copy of your passwords somewhere else.
 
@@ -19,7 +19,7 @@ klid init
 klid start
 ```
 
-`klid init` creates the vault and asks you to choose its master password. Nobody can recover it if you forget it.
+`klid init` creates the vault and asks you to choose its master password. You can also do that in the window. Nobody can recover it if you forget it.
 
 Or build it yourself with Rust and Apple's command line tools: `scripts/bundle.sh`, then move `dist/Klid.app` to Applications.
 
@@ -39,6 +39,7 @@ klid edit github --otp    # asks for the secret or otpauth:// link
 klid rm github            # moves it to the recycle bin
 klid generate 32
 klid passwd               # changes the master password
+klid config set clear_after 60
 klid --help
 ```
 
@@ -52,6 +53,7 @@ Claude Code, Codex, Cursor and other agents that can run commands can use passwo
 
 - While the app holds the vault unlocked, it opens a window before a program reads a password or one-time code, or changes or deletes an entry. The window shows the entry, the command and what started it. <kbd>⌘Y</kbd> allows it once, <kbd>↩</kbd> denies it, and no answer within a minute counts as no. Your own `klid get` and `klid copy` ask too, because Klid cannot tell who typed them.
 - `klid run` puts passwords (`--env`) and one-time codes (`--env-otp`) into the environment of one command, so they stay out of the output. The command itself can still print them, so read it before you allow it.
+- Changing a setting on the command line asks too.
 - `klid ls`, `klid show` and `klid status` accept `--json`. Lists include notes, so don't keep secrets there.
 - The exit code is 3 if the vault is locked and 4 if you denied the request.
 
@@ -61,7 +63,7 @@ The [skill](skills/klid/SKILL.md) teaches agents to use `klid run`, and to stop 
 klid skill install
 ```
 
-This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, whichever you use. For another agent, add `--to` and its skills folder. The skill is a link into the app, so upgrades update it too. `--copy` gives you a copy to change instead. Before you uninstall Klid, run `klid skill remove`. The skill only guides agents. The window is what stops them.
+This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, whichever you use. There is also a button under **Settings → Programs & AI**. For another agent, add `--to` and its skills folder. The skill is a link into the app, so upgrades update it too. `--copy` gives you a copy to change instead. Before you uninstall Klid, run `klid skill remove`. The skill only guides agents. The window is what stops them.
 
 ## Keys
 
@@ -71,11 +73,15 @@ This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, 
 | <kbd>↩</kbd> or <kbd>⌘1</kbd>–<kbd>⌘9</kbd> | Copy the password |
 | <kbd>⌘U</kbd> / <kbd>⌘T</kbd> | Copy the user name / one-time code |
 | <kbd>⌘O</kbd> | Open the site |
+| <kbd>⌘N</kbd> / <kbd>⌘E</kbd> / <kbd>⌘⌫</kbd> | Add / edit / delete an entry |
 | <kbd>⌘L</kbd> | Lock |
+| <kbd>⌘,</kbd> | Settings |
 
 ## Settings
 
-`klid config` prints the path of the settings file: the vault's location, the hotkey, the times until the clipboard is cleared and the vault locks, and whether programs need your approval. To use an existing KeePass file, set `vault` there.
+Press <kbd>⌘,</kbd> in the search window, choose **Settings…** in the menu bar, or run `klid settings`: the hotkey, the vault's location, the times until the clipboard is cleared and the vault locks, and whether programs need your approval. Changes there apply immediately. To use an existing KeePass file, choose it under **Vault**.
+
+`klid config` prints the settings, and `klid config set` changes one of them. The running app asks you first, and then uses it immediately. The settings are in a commented text file, which `klid config edit` opens. Restart Klid after changing the file. That locks the vault, so a program cannot quietly turn off the approvals.
 
 ## Security
 

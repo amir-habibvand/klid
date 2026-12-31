@@ -173,7 +173,7 @@ fn with_app(k: &Klid, approve: &str, settings: &str, checks: impl FnOnce()) {
     std::fs::write(k.dir().join("config.toml"), format!("hotkey = \"none\"\n{settings}")).unwrap();
     // Left over from the last run, and a sign below that the app is ready.
     let _ = std::fs::remove_file(k.dir().join("agent.sock"));
-    let mut app = k.command(&["app"]).env("KLID_APPROVE", approve).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut app = k.command(&["app"]).env("KLID_APPROVE", approve).env("KLID_STEPS", "approve clear_after=7").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     for _ in 0..100 {
         if k.dir().join("agent.sock").exists() {
             break;
@@ -248,6 +248,123 @@ fn programs_need_approval() {
         k.ok(&["unlock"], MASTER);
         assert_eq!(k.ok(&["get", "a"], ""), "secret");
     });
+}
+
+/// Any program can write to the settings file, but only the user can use the window.
+#[test]
+fn approvals_are_turned_off_in_the_window_only() {
+    let k = Klid::new();
+    k.ok(&["add", "a"], &format!("{MASTER}\nsecret"));
+    with_app(&k, "deny", "", || {
+        k.ok(&["unlock"], MASTER);
+        std::fs::write(k.dir().join("config.toml"), "hotkey = \"none\"\napprove = false # by a program").unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(exit_code(&k, &["get", "a"]), Some(4));
+        std::fs::write(k.dir().join("config.toml"), "hotkey = \"none\" # mine").unwrap();
+        k.ok(&["settings"], "");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(k.ok(&["get", "a"], ""), "secret");
+    });
+    let file = std::fs::read_to_string(k.dir().join("config.toml")).unwrap();
+    assert!(file.contains("# mine") && file.contains("approve = false") && file.contains("clear_after = 7"), "{file}");
+}
+
+/// Uses the app like a person: `keys` are pressed in the search window, and `form` is typed into the dialog
+/// that opens. Returns what the app reports.
+fn in_window(k: &Klid, master: Option<&str>, query: &str, keys: &str, form: &str) -> String {
+    let mut c = k.command(&["app"]);
+    c.env("KLID_SNAPSHOT", k.dir().join("window.png")).env("KLID_QUERY", query).env("KLID_KEYS", keys).env("KLID_FORM", form);
+    if let Some(m) = master {
+        c.env("KLID_TYPE_PASSWORD", m);
+    }
+    let out = c.stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn entries_can_be_edited_in_the_window() {
+    // Return in an empty Klid creates the vault.
+    let k = Klid(tempfile::Builder::new().prefix("klid").tempdir().unwrap());
+    let vault = k.dir().join("vault.kdbx");
+    assert!(in_window(&k, None, "", "36", "short|short").contains("at least 10"));
+    assert!(in_window(&k, None, "", "36", &format!("{MASTER}|{MASTER}x")).contains("not the same"));
+    assert!(!vault.exists());
+    in_window(&k, None, "", "36", &format!("{MASTER}|{MASTER}"));
+    assert_eq!(k.ok(&["ls"], MASTER), "");
+
+    let window = |query: &str, keys: &str, form: &str| in_window(&k, Some(MASTER), query, keys, form);
+    let show = |q: &str| serde_json::from_str::<serde_json::Value>(&k.ok(&["show", q, "--json"], MASTER)).unwrap();
+    window("", "0n", "GitHub|ann|typed|true|https://github.com|JBSWY3DPEHPK3PXP|a note");
+    let i = show("github");
+    assert_eq!((&i["username"], &i["url"], &i["notes"], &i["otp"]), (&"ann".into(), &"https://github.com".into(), &"a note".into(), &true.into()));
+    assert_eq!(k.ok(&["get", "github"], MASTER), "typed");
+    window("", "0n", "GitLab|bob||true|||");
+    assert_eq!(k.ok(&["get", "gitlab"], MASTER).len(), 20);
+    assert!(window("", "0n", "x|||false|||").contains("type a password"));
+    assert!(window("", "0n", " ||p|false|||").contains("title is empty"));
+    assert!(window("", "0n", "GitHub|ann|p|false|||").contains("already exists"));
+
+    // Empty secrets are kept, and only the selected entry changes.
+    window("github", "0e", "GitHub 2|ann2||false|||");
+    let i = show("github 2");
+    assert_eq!((&i["username"], &i["url"], &i["otp"]), (&"ann2".into(), &"".into(), &true.into()));
+    assert_eq!(k.ok(&["get", "github 2"], MASTER), "typed");
+    window("github", "0e", "GitHub 2|ann2||true|||");
+    assert_eq!(k.ok(&["get", "github 2"], MASTER).len(), 20);
+    window("nothing like this", "0e,51d", "x|||true|||");
+    assert_eq!(k.ok(&["ls"], MASTER).lines().count(), 2);
+    window("gitlab", "51d", "");
+    assert_eq!(k.ok(&["ls"], MASTER).lines().count(), 1);
+}
+
+#[test]
+fn settings_on_the_command_line() {
+    let k = Klid::new();
+    k.ok(&["add", "a", "-g"], MASTER);
+    // Without the app, only the file changes.
+    k.ok(&["config", "set", "clear_after", "5"], "");
+    assert_eq!(k.ok(&["config", "get", "clear_after"], ""), "5");
+    assert!(k.ok(&["config"], "").contains("clear_after = 5"));
+    k.fails(&["config", "set", "clear_after", "soon"], "", "whole number");
+    k.fails(&["config", "set", "nope", "1"], "", "no setting named");
+    k.fails(&["config", "get", "nope"], "", "no setting named");
+    assert!(k.ok(&["config", "get", "vault"], "").ends_with("vault.kdbx"));
+    let path = k.ok(&["config", "path"], "");
+    k.ok(&["config", "reset"], "");
+    assert_eq!(k.ok(&["config", "get", "clear_after"], ""), "30");
+    assert!(std::fs::read_to_string(format!("{path}.old")).unwrap().contains("clear_after = 5"));
+
+    let refused = |args: &[&str]| assert_eq!(exit_code(&k, args), Some(4), "{args:?}");
+    with_app(&k, "deny", "", || {
+        // Also while the vault is locked, because the change would last.
+        refused(&["config", "set", "approve", "false"]);
+        k.ok(&["unlock"], MASTER);
+        refused(&["config", "set", "approve", "false"]);
+        refused(&["config", "reset"]);
+        refused(&["get", "a"]);
+        k.fails(&["config", "set", "nope", "1"], "", "no setting named");
+    });
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("false"));
+    // A real window stays open while the vault is locked, and then expires.
+    with_app(&k, "1", "", || {
+        let start = std::time::Instant::now();
+        refused(&["config", "set", "approve", "false"]);
+        assert!(start.elapsed() > Duration::from_millis(900));
+    });
+    with_app(&k, "allow", "", || {
+        k.ok(&["unlock"], MASTER);
+        k.fails(&["config", "set", "clear_after", "soon"], "", "whole number");
+        k.fails(&["config", "set", "vault", "/no/such.kdbx"], "", "there is no file");
+        k.ok(&["config", "set", "clear_after", "9"], "");
+        assert_eq!(k.ok(&["config", "get", "clear_after"], ""), "9");
+        assert!(k.ok(&["status"], "").contains("unlocked"));
+        // Another vault locks this one.
+        std::fs::copy(k.dir().join("vault.kdbx"), k.dir().join("other.kdbx")).unwrap();
+        k.ok(&["config", "set", "vault", k.dir().join("other.kdbx").to_str().unwrap()], "");
+        assert!(k.ok(&["status"], "").contains("Running, locked"));
+    });
+    assert!(k.ok(&["config", "get", "vault"], "").ends_with("other.kdbx"));
 }
 
 /// Quitting or locking must not wait for an answer.

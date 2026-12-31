@@ -1,10 +1,12 @@
 //! The menu bar app: holds the unlocked vault, and shows the search window.
+mod form;
+mod settings;
 mod ui;
 
 use crate::{
     agent::{self, Agent, Approval, Event},
-    clipboard, config::{self, Config}, login,
-    vault::{Field, Info, Reply, Request},
+    clipboard, config::{self, Config}, generate, login,
+    vault::{self, Field, Info, Reply, Request, Values},
 };
 use anyhow::{Context, Result, bail};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
@@ -23,10 +25,12 @@ use std::{
     sync::{Arc, mpsc::{Receiver, channel}},
     time::{Duration, Instant},
 };
+use settings::Settings;
 use ui::Ui;
 use zeroize::Zeroizing;
 
-const KEYS: &str = "↩ copy password   ⌘U user name   ⌘T one-time code   ⌘O open site   ⌘L lock";
+const KEYS: &str = "↩ password   ⌘U user name   ⌘T one-time code   ⌘O open site   ⌘N new   ⌘E edit   ⌘⌫ delete   ⌘, settings";
+const NO_VAULT: &str = "There is no vault yet. Press ↩ to create one.";
 const LOCKED: &str = "Locked. Type the master password and press ↩.";
 const POLL: f64 = 0.3;
 /// Seconds until a question that nobody answers counts as denied.
@@ -34,16 +38,26 @@ const PATIENCE: u64 = 60;
 
 pub struct State {
     agent: Arc<Agent>,
-    config: Config,
+    config: RefCell<Config>,
+    settings: OnceCell<Retained<Settings>>,
     rows: RefCell<Vec<Info>>,
     ui: OnceCell<Ui>,
     status_item: OnceCell<Retained<NSStatusItem>>,
     hotkeys: OnceCell<GlobalHotKeyManager>,
+    hotkey: Cell<Option<HotKey>>,
     events: Receiver<Event>,
-    approvals: RefCell<VecDeque<Box<Approval>>>,
-    /// When the open question expires. `None` means that none is open.
-    asking: Cell<Option<Instant>>,
+    approvals: RefCell<VecDeque<Approval>>,
+    /// Whether the next question is about to open, or open.
+    asking: Cell<bool>,
+    /// When to close the open dialog.
+    dialog: Cell<Option<Dialog>>,
     _lock: File,
+}
+
+#[derive(Clone, Copy)]
+struct Dialog {
+    expires: Option<Instant>,
+    needs_vault: bool,
 }
 
 thread_local!(static APP: OnceCell<Retained<Delegate>> = const { OnceCell::new() });
@@ -140,6 +154,12 @@ define_class!(
             capture(&self.ui().panel, &std::env::var("KLID_SNAPSHOT").unwrap());
         }
 
+        #[cfg(debug_assertions)]
+        #[unsafe(method(pressKeys:))]
+        fn press_keys(&self, _o: Option<&AnyObject>) {
+            self.press(&std::env::var("KLID_PRESS").unwrap());
+        }
+
         #[unsafe(method(resetIcon:))]
         fn reset_icon(&self, _o: Option<&AnyObject>) {
             self.icon("key.horizontal", "Klid");
@@ -158,6 +178,16 @@ define_class!(
         #[unsafe(method(menuShow:))]
         fn menu_show(&self, _o: Option<&AnyObject>) {
             self.show();
+        }
+
+        #[unsafe(method(menuNew:))]
+        fn menu_new(&self, _o: Option<&AnyObject>) {
+            self.edit(None);
+        }
+
+        #[unsafe(method(menuSettings:))]
+        fn menu_settings(&self, _o: Option<&AnyObject>) {
+            self.show_settings();
         }
 
         #[unsafe(method(menuLogin:))]
@@ -188,14 +218,17 @@ pub fn run() -> Result<()> {
     agent::listen(agent.clone(), sender)?;
     let state = State {
         agent,
-        config,
+        config: RefCell::new(config),
+        settings: OnceCell::new(),
         rows: RefCell::default(),
         ui: OnceCell::new(),
         status_item: OnceCell::new(),
         hotkeys: OnceCell::new(),
+        hotkey: Cell::new(None),
         events,
         approvals: RefCell::default(),
-        asking: Cell::new(None),
+        asking: Cell::new(false),
+        dialog: Cell::new(None),
         _lock: lock,
     };
     let this = Delegate::alloc(mtm).set_ivars(state);
@@ -225,6 +258,7 @@ impl Delegate {
         menu.setDelegate(Some(ProtocolObject::from_ref(self)));
         bar.setMenu(Some(&menu));
         let _ = s.status_item.set(bar);
+        self.add_edit_menu();
         self.icon("key.horizontal", "Klid");
         if let Err(e) = self.register_hotkey() {
             self.report(&format!("The hotkey does not work: {e:#}"));
@@ -241,13 +275,23 @@ impl Delegate {
         }
     }
 
+    fn release_hotkey(&self) {
+        let s = self.ivars();
+        if let (Some(m), Some(k)) = (s.hotkeys.get(), s.hotkey.take()) {
+            let _ = m.unregister(k);
+        }
+    }
+
     fn register_hotkey(&self) -> Result<()> {
         let s = self.ivars();
-        let name = &s.config.hotkey;
+        self.release_hotkey();
+        let name = s.config.borrow().hotkey.clone();
         let key: HotKey = name.parse().with_context(|| format!("{name:?} is not a hotkey"))?;
-        let manager = GlobalHotKeyManager::new()?;
-        manager.register(key).with_context(|| format!("another app may be using {name}"))?;
-        let _ = s.hotkeys.set(manager);
+        if s.hotkeys.get().is_none() {
+            let _ = s.hotkeys.set(GlobalHotKeyManager::new()?);
+        }
+        s.hotkeys.get().expect("just set").register(key).with_context(|| format!("another app may be using {name}"))?;
+        s.hotkey.set(Some(key));
         // Carbon calls this on the main thread, where APP lives.
         GlobalHotKeyEvent::set_event_handler(Some(|e: GlobalHotKeyEvent| {
             if e.state() == HotKeyState::Pressed {
@@ -257,29 +301,115 @@ impl Delegate {
         Ok(())
     }
 
+    /// The menu is never visible, but it gives text fields their usual shortcuts.
+    fn add_edit_menu(&self) {
+        let mtm = self.mtm();
+        let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Edit"));
+        for (title, action, key) in [
+            ("Undo", sel!(undo:), "z"),
+            ("Redo", sel!(redo:), "Z"),
+            ("Cut", sel!(cut:), "x"),
+            ("Copy", sel!(copy:), "c"),
+            ("Paste", sel!(paste:), "v"),
+            ("Select All", sel!(selectAll:), "a"),
+            ("Close", sel!(performClose:), "w"),
+        ] {
+            unsafe { edit.addItemWithTitle_action_keyEquivalent(&NSString::from_str(title), Some(action), &NSString::from_str(key)) };
+        }
+        let (bar, holder) = (NSMenu::new(mtm), NSMenuItem::new(mtm));
+        holder.setSubmenu(Some(&edit));
+        bar.addItem(&holder);
+        NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
+    }
+
+    // ---- settings ----
+
+    fn settings(&self) -> &Settings {
+        self.ivars().settings.get_or_init(|| Settings::new(self.mtm()))
+    }
+
+    fn show_settings(&self) {
+        self.hide();
+        self.settings().show();
+        // Tests use the window like this.
+        #[cfg(debug_assertions)]
+        if let Ok(steps) = std::env::var("KLID_STEPS") {
+            self.settings().simulate(&steps);
+        }
+    }
+
+    /// Changes a setting from the window, which applies right away. Changes in the file wait for
+    /// a restart, which locks the vault, so that a program cannot turn off the approvals by itself.
+    fn change_setting(&self, key: &str, text: &str) -> Result<()> {
+        let s = self.ivars();
+        let (old, new) = (s.config.borrow().clone(), s.config.borrow().with(key, text)?);
+        if key == "vault" && !new.vault_path()?.is_file() && !text.is_empty() {
+            bail!("there is no file at {text}");
+        }
+        s.config.replace(new.clone());
+        let apply = || -> Result<()> {
+            if key == "hotkey" {
+                self.register_hotkey()?;
+            }
+            Config::save(key, text)?;
+            s.agent.configure(&new)
+        };
+        apply().inspect_err(|_| {
+            s.config.replace(old);
+            if key == "hotkey" {
+                let _ = self.register_hotkey();
+            }
+        })
+    }
+
+    /// Puts the default settings back, except for the vault's location.
+    fn reset_settings(&self) -> Result<()> {
+        let s = self.ivars();
+        config::reset()?;
+        let new = Config { vault: s.config.borrow().vault.clone(), ..Config::default() };
+        s.config.replace(new.clone());
+        s.agent.configure(&new)?;
+        self.register_hotkey()
+    }
+
     fn tick(&self) {
         let s = self.ivars();
         while let Ok(e) = s.events.try_recv() {
             match e {
-                Event::Show => self.show(),
+                Event::Show => {
+                    self.show();
+                    #[cfg(debug_assertions)]
+                    if std::env::var_os("KLID_PRESS").is_some() {
+                        self.later(sel!(pressKeys:), 0.3);
+                    }
+                }
                 Event::Quit => self.quit(),
+                Event::Settings => self.show_settings(),
+                Event::Set(change, done) => {
+                    // The program may have given up.
+                    let _ = done.send(match change {
+                        Some((key, value)) => self.change_setting(&key, &value),
+                        None => self.reset_settings(),
+                    });
+                    self.settings().refresh();
+                }
                 Event::Approve(a) => s.approvals.borrow_mut().push_back(a),
             }
         }
-        s.agent.lock_if_idle(s.config.lock_after);
+        s.agent.lock_if_idle(s.config.borrow().lock_after);
         #[cfg(debug_assertions)]
         if std::env::var("KLID_APPROVE").is_ok_and(|v| v == "space") {
             self.press_space();
         }
-        match s.asking.get() {
-            // This also runs while a question is open.
-            Some(end) if Instant::now() > end || s.agent.locked() => self.stop_asking(),
-            None if !s.approvals.borrow().is_empty() => {
-                s.asking.set(Some(Instant::now() + patience()));
-                // Not from here, because the timer has to go on while the question is open.
-                self.later(sel!(askNext:), 0.0);
+        // This also runs while a dialog is open.
+        if let Some(d) = s.dialog.get()
+            && (d.expires.is_some_and(|e| Instant::now() > e) || d.needs_vault && s.agent.locked()) {
+                self.close_dialog();
             }
-            _ => {}
+        if !s.asking.get() && !s.approvals.borrow().is_empty() {
+            s.asking.set(true);
+            // Not from here, because the timer has to go on while the question is open.
+            self.later(sel!(askNext:), 0.0);
         }
         // The command line can lock and unlock too.
         if self.ui().panel.isVisible() && s.agent.locked() == self.ui().password.isHidden() {
@@ -302,7 +432,7 @@ impl Delegate {
             // The program may have given up.
             let _ = a.answer.send(allowed);
         }
-        s.asking.set(None);
+        s.asking.set(false);
     }
 
     fn allows(&self, a: &Approval) -> bool {
@@ -313,11 +443,23 @@ impl Delegate {
             _ => {}
         }
         let alert = ui::question(self.mtm(), a);
+        let dialog = Dialog { expires: Some(Instant::now() + patience()), needs_vault: a.needs_vault };
+        self.dialog(dialog, || alert.runModal() == NSAlertSecondButtonReturn)
+    }
+
+    /// Runs a dialog in front of other apps, and then goes back to the one that was used before.
+    fn dialog<T>(&self, dialog: Dialog, run: impl FnOnce() -> T) -> T {
+        let before = NSWorkspace::sharedWorkspace().frontmostApplication();
         // Without this, the keys would go to another app.
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
-        self.ivars().asking.set(Some(Instant::now() + patience()));
-        alert.runModal() == NSAlertSecondButtonReturn
+        self.ivars().dialog.set(Some(dialog));
+        let out = run();
+        self.ivars().dialog.set(None);
+        if let Some(b) = before.filter(|b| b.processIdentifier() != std::process::id() as i32) {
+            b.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
+        out
     }
 
     /// Presses the space bar in the open question, as someone typing in another app might.
@@ -333,14 +475,14 @@ impl Delegate {
         }
     }
 
-    /// Closes the open question, which counts as denied.
-    fn stop_asking(&self) {
+    /// Closes the open dialog, which counts as denied or cancelled.
+    fn close_dialog(&self) {
         let app = NSApplication::sharedApplication(self.mtm());
         if app.modalWindow().is_none() {
             return;
         }
         app.stopModalWithCode(NSModalResponseCancel);
-        // The question notices only when an event arrives.
+        // The dialog notices only when an event arrives.
         let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
             NSEventType::ApplicationDefined, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, 0, None, 0, 0, 0,
         );
@@ -388,7 +530,7 @@ impl Delegate {
         ui.search.setHidden(locked);
         self.search();
         if locked {
-            self.status(if s.agent.exists() { LOCKED } else { "There is no vault yet. Run `klid init` in Terminal." });
+            self.status(if s.agent.exists() { LOCKED } else { NO_VAULT });
         }
         self.focus();
     }
@@ -408,7 +550,7 @@ impl Delegate {
         if !s.agent.locked() {
             match s.agent.run(Request::List(ui.search.stringValue().to_string())) {
                 Ok(Reply::Entries(e)) => {
-                    self.status(if e.is_empty() { "Nothing found. Add entries with `klid add` in Terminal." } else { KEYS });
+                    self.status(if e.is_empty() { "Nothing found. Press ⌘N to add an entry." } else { KEYS });
                     rows = e;
                 }
                 Ok(_) => {}
@@ -454,12 +596,14 @@ impl Delegate {
         let chars = e.charactersIgnoringModifiers().map(|c| c.to_string().to_lowercase()).unwrap_or_default();
         match e.keyCode() {
             53 => self.hide(),
+            36 | 76 if !self.ui().password.isHidden() && !self.ivars().agent.exists() => self.create_vault(),
             36 | 76 if !self.ui().password.isHidden() => self.unlock(),
             36 | 76 => self.copy(self.selected(), Field::Password),
             125 => self.move_by(1),
             126 => self.move_by(-1),
             121 => self.move_by(8),
             116 => self.move_by(-8),
+            51 if cmd => self.delete(),
             _ if ctrl && chars == "n" => self.move_by(1),
             _ if ctrl && chars == "p" => self.move_by(-1),
             _ if cmd => {
@@ -470,7 +614,14 @@ impl Delegate {
                     "u" => self.copy(self.selected(), Field::Username),
                     "t" => self.copy(self.selected(), Field::Otp),
                     "o" => self.open_site(),
+                    "n" => self.edit(None),
+                    "e" => {
+                        if let Some(i) = self.row(self.selected()) {
+                            self.edit(Some(i));
+                        }
+                    }
                     "l" => self.lock(),
+                    "," => self.show_settings(),
                     // An accessory app has no Edit menu to provide these.
                     "v" => drop(edit(sel!(paste:))),
                     "x" => drop(edit(sel!(cut:))),
@@ -526,16 +677,133 @@ impl Delegate {
         let s = self.ivars();
         let done = || -> Result<()> {
             let Reply::Text(text) = s.agent.run(Request::GetId(i.id, field))? else { bail!("unexpected answer") };
-            clipboard::copy(&Zeroizing::new(text), s.config.clear_after)
+            clipboard::copy(&Zeroizing::new(text), s.config.borrow().clear_after)
         };
         match done() {
             Ok(()) => {
                 self.hide();
-                self.icon("checkmark", "Copied");
-                self.later(sel!(resetIcon:), 1.2);
+                self.done("Copied");
             }
             Err(e) => self.status(&format!("{e:#}")),
         }
+    }
+
+    /// Shows for a moment in the menu bar that something worked.
+    fn done(&self, what: &str) {
+        self.icon("checkmark", what);
+        self.later(sel!(resetIcon:), 1.2);
+    }
+
+    /// Asks for values until `save` accepts them. What was typed stays in the fields after a mistake.
+    fn ask(&self, [title, detail, button]: [&str; 3], needs_vault: bool, mut values: Vec<Zeroizing<String>>, fields: impl Fn(&[Zeroizing<String>]) -> Vec<form::Field<'_>>, save: impl Fn(&[Zeroizing<String>]) -> Result<()>) -> bool {
+        let mut detail = detail.to_string();
+        loop {
+            let show = || self.dialog(Dialog { expires: None, needs_vault }, || form::form(self.mtm(), title, &detail, button, &fields(&values)));
+            #[cfg(not(debug_assertions))]
+            let typed = show();
+            // Tests give the text of all fields at once, and don't correct mistakes.
+            #[cfg(debug_assertions)]
+            let typed = match std::env::var("KLID_FORM") {
+                Err(_) => show(),
+                Ok(_) if detail.starts_with("Not saved") => {
+                    eprintln!("{detail}");
+                    None
+                }
+                Ok(t) => Some(t.split('|').map(String::from).collect()),
+            };
+            let Some(typed) = typed else { return false };
+            values = typed.into_iter().map(Zeroizing::new).collect();
+            match save(&values) {
+                Ok(()) => return true,
+                Err(e) => detail = format!("Not saved: {e:#}"),
+            }
+        }
+    }
+
+    /// Edits an entry, or adds one.
+    fn edit(&self, entry: Option<Info>) {
+        use form::Field::*;
+        let s = self.ivars();
+        if s.agent.locked() {
+            return;
+        }
+        self.hide();
+        let new = entry.is_none();
+        let (id, old) = match entry {
+            Some(i) => (i.id, [i.title, i.username, String::new(), "false".into(), i.url, String::new(), i.notes]),
+            None => (String::new(), ["", "", "", "true", "", "", ""].map(String::from)),
+        };
+        let (title, button, detail) = if new {
+            ("New entry", "Add", "")
+        } else {
+            ("Edit entry", "Save", "Leave the password and the one-time code secret empty to keep them.")
+        };
+        let saved = self.ask([title, detail, button], true, old.map(Zeroizing::new).into(), |v| vec![
+            Line("Title", &v[0]),
+            Line("User name", &v[1]),
+            Secret("Password", &v[2]),
+            Check("Generate a password, unless one is typed", v[3].as_str() == "true"),
+            Line("Website", &v[4]),
+            Secret("One-time code secret or otpauth:// link (optional)", &v[5]),
+            Text("Notes", &v[6]),
+        ], |v| {
+            let password = match (v[2].as_str(), v[3].as_str()) {
+                ("", "true") => Some(generate::password(generate::LENGTH, true)?.to_string()),
+                ("", _) if new => bail!("type a password, or generate one"),
+                ("", _) => None,
+                (p, _) => Some(p.to_string()),
+            };
+            let values = Values {
+                title: Some(v[0].trim().into()),
+                username: Some(v[1].trim().into()),
+                password,
+                url: Some(v[4].trim().into()),
+                notes: Some(v[6].to_string()),
+                otp: Some(v[5].to_string()).filter(|o| !o.trim().is_empty()),
+            };
+            s.agent.run(if new { Request::Add(values) } else { Request::Edit(id.clone(), values) }).map(drop)
+        });
+        if saved {
+            self.done("Saved");
+        }
+    }
+
+    /// Moves the selected entry to the recycle bin.
+    fn delete(&self) {
+        let Some(i) = self.row(self.selected()) else { return };
+        self.hide();
+        let title = format!("Delete “{}”?", i.title);
+        let detail = "It moves to the vault's recycle bin, where KeePass apps can restore it.";
+        if self.ask([&title, detail, "Delete"], true, vec![], |_| vec![], |_| self.ivars().agent.run(Request::Remove(i.id.clone())).map(drop)) {
+            self.done("Deleted");
+        }
+    }
+
+    fn create_vault(&self) {
+        use form::Field::Secret;
+        self.hide();
+        let detail = "The master password opens the vault. Nobody can recover it if you forget it. Four or more random words work well.";
+        let empty = vec![Zeroizing::default(), Zeroizing::default()];
+        let made = self.ask(["Create your vault", detail, "Create"], false, empty, |v| vec![Secret("Master password", &v[0]), Secret("The same again", &v[1])], |v| {
+            new_master(&v[0], &v[1])?;
+            self.ivars().agent.create(v[0].clone())
+        });
+        if made {
+            self.done("Created");
+        }
+    }
+
+    /// Returns whether the password was changed.
+    fn change_master(&self) -> bool {
+        use form::Field::Secret;
+        let empty = vec![Zeroizing::default(), Zeroizing::default(), Zeroizing::default()];
+        let detail = "Nobody can recover it if you forget it. The vault is locked afterwards. The .bak file next to it still opens with the old password until the next change.";
+        self.ask(["Change the master password", detail, "Change"], false, empty, |v| {
+            vec![Secret("Current master password", &v[0]), Secret("New master password", &v[1]), Secret("The same again", &v[2])]
+        }, |v| {
+            new_master(&v[1], &v[2])?;
+            self.ivars().agent.change_password(v[0].clone(), v[1].clone())
+        })
     }
 
     fn open_site(&self) {
@@ -562,8 +830,10 @@ impl Delegate {
             item
         };
         add("Search Passwords…", sel!(menuShow:));
+        add("New Entry…", sel!(menuNew:)).setEnabled(!self.ivars().agent.locked());
         add("Lock", sel!(lockNow:)).setEnabled(!self.ivars().agent.locked());
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        add("Settings…", sel!(menuSettings:));
         add("Launch at Login", sel!(menuLogin:)).setState(if login::enabled() { NSControlStateValueOn } else { NSControlStateValueOff });
         add("Quit Klid", sel!(menuQuit:));
     }
@@ -590,11 +860,32 @@ impl Delegate {
         self.icon("exclamationmark.triangle", message);
     }
 
-    /// Draws the window into a PNG for development, without showing it.
-    /// KLID_KEYS holds keys as `code+letter`, for example `125,0u` for Down and then Command-U.
+    /// Presses keys, given as `code+letter`, for example `125,0u` for Down and then Command-U.
+    #[cfg(debug_assertions)]
+    fn press(&self, keys: &str) {
+        for k in keys.split(',').filter(|k| !k.is_empty()) {
+            let digits = k.trim_end_matches(|c: char| c.is_alphabetic());
+            let letter = NSString::from_str(&k[digits.len()..]);
+            let flags = if letter.is_empty() { NSEventModifierFlags::empty() } else { NSEventModifierFlags::Command };
+            let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, 0, None, &letter, &letter, false, digits.parse().unwrap(),
+            ).unwrap();
+            eprintln!("key {k}: handled {}", self.key_down(&e));
+        }
+    }
+
+    /// Draws the window into a PNG for development, without showing it. KLID_KEYS are pressed first.
     #[cfg(debug_assertions)]
     fn snapshot(&self, path: &str) {
         let ui = self.ui();
+        if let Some(n) = std::env::var("KLID_TAB").ok().and_then(|n| n.parse().ok()) {
+            self.settings().select_tab(n);
+            self.settings().simulate(&std::env::var("KLID_STEPS").unwrap_or_default());
+            self.settings().show();
+            // macOS needs a moment to draw it.
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(1.0));
+            return capture(self.settings().window(), path);
+        }
         self.reset();
         if let Ok(p) = std::env::var("KLID_TYPE_PASSWORD") {
             ui.password.setStringValue(&NSString::from_str(&p));
@@ -604,15 +895,7 @@ impl Delegate {
             ui.search.setStringValue(&NSString::from_str(&q));
             self.search();
         }
-        for k in std::env::var("KLID_KEYS").unwrap_or_default().split(',').filter(|k| !k.is_empty()) {
-            let digits = k.trim_end_matches(|c: char| c.is_alphabetic());
-            let letter = NSString::from_str(&k[digits.len()..]);
-            let flags = if letter.is_empty() { NSEventModifierFlags::empty() } else { NSEventModifierFlags::Command };
-            let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, 0, None, &letter, &letter, false, digits.parse().unwrap(),
-            ).unwrap();
-            eprintln!("key {k}: handled {}", self.key_down(&e));
-        }
+        self.press(&std::env::var("KLID_KEYS").unwrap_or_default());
         eprintln!("status: {}", ui.status.stringValue());
         let view = ui.panel.contentView().unwrap();
         // For the website: KLID_POSE=light or dark shows the window for a moment and captures it
@@ -637,6 +920,14 @@ impl Delegate {
         std::fs::write(path, png.to_vec()).unwrap();
         std::process::exit(0);
     }
+}
+
+fn new_master(password: &str, again: &str) -> Result<()> {
+    vault::check_master(password)?;
+    if password != again {
+        bail!("the two are not the same");
+    }
+    Ok(())
 }
 
 /// How long a question stays open. Tests set `KLID_APPROVE` to a number of seconds.

@@ -39,7 +39,7 @@ If several entries match, use the id from `klid ls --json`.
 - Don't use `klid get` or `klid otp`: they print the secret. Use them only if the user asks to have it shown here.
 - Don't run commands under `klid run` that print their environment, such as `env` or `set -x`.
 - Never ask for the master password, and never pass it to a command.
-- Don't change `approve` in Klid's settings, and don't open the vault file yourself.
+- Don't change Klid's settings, with `klid config` or in the file, unless the user asks for exactly that. Never turn off `approve`. Don't open the vault file yourself.
 - `klid edit` and `klid rm` only when the user asks for exactly that.
 
 ## Other tasks

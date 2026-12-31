@@ -49,11 +49,11 @@ pub struct Ui {
     pub status: Retained<NSTextField>,
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-fn label(mtm: MainThreadMarker, frame: NSRect, size: f64, text: &str) -> Retained<NSTextField> {
+pub fn label(mtm: MainThreadMarker, frame: NSRect, size: f64, text: &str) -> Retained<NSTextField> {
     let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     l.setFrame(frame);
     l.setFont(Some(&NSFont::systemFontOfSize(size)));
@@ -142,9 +142,7 @@ pub fn build(mtm: MainThreadMarker, app: &Delegate) -> Ui {
 /// Asks whether a program may do something. Return denies, so that typing in another app cannot allow it.
 pub fn question(mtm: MainThreadMarker, a: &Approval) -> Retained<NSAlert> {
     let alert = NSAlert::new(mtm);
-    let one_line = |s: &str| -> String { s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(100).collect() };
-    let user = if a.entry.username.is_empty() { String::new() } else { format!(" ({})", one_line(&a.entry.username)) };
-    alert.setMessageText(&NSString::from_str(&format!("Allow a program to {} “{}”{user}?", a.action, one_line(&a.entry.title))));
+    alert.setMessageText(&NSString::from_str(&a.question));
     alert.setInformativeText(&NSString::from_str(&format!("{}\n\nReturn denies, ⌘Y allows.", a.from)));
     let deny = alert.addButtonWithTitle(ns_string!("Deny"));
     let allow = alert.addButtonWithTitle(ns_string!("Allow Once"));

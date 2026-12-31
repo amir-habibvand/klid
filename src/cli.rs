@@ -2,7 +2,7 @@
 use crate::{
     agent::{self, Answer, Ask, Refusal},
     clipboard, config::{self, Config}, generate, login, skill,
-    vault::{Field, Info, Reply, Request, Values, Vault},
+    vault::{self, Field, Info, Reply, Request, Values, Vault},
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -94,6 +94,7 @@ enum Cmd {
         values: ValueArgs,
     },
     /// Move an entry to the recycle bin
+    #[command(visible_alias = "delete")]
     Rm {
         #[arg(required = true)]
         query: Vec<String>,
@@ -112,6 +113,7 @@ enum Cmd {
     /// Start Klid in the menu bar, for the hotkey and to keep the vault unlocked
     Start,
     /// Quit the menu bar app
+    #[command(visible_alias = "quit")]
     Stop,
     /// Unlock the vault in the running app
     Unlock,
@@ -124,10 +126,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Start Klid when you log in
+    /// Start Klid when you log in: on, off or status
     Login { state: State },
-    /// Print the path of the settings file, creating it if needed
-    Config,
+    /// Open the settings window of the running app
+    Settings,
+    /// Print or change settings; without a command, print them all
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
+    },
     /// Print the guide for AI agents, or install it as a skill
     Skill {
         #[command(subcommand)]
@@ -140,6 +147,24 @@ enum Cmd {
     App,
     #[command(hide = true)]
     ClearClipboard { change: isize, seconds: u64 },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print one setting, such as clear_after
+    Get { name: String },
+    /// Change a setting. The running app asks you first, and then uses it immediately
+    Set {
+        name: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// Open the settings file in your editor ($VISUAL or $EDITOR)
+    Edit,
+    /// Print the path of the settings file
+    Path,
+    /// Go back to the default settings, except for the vault's location. The old file is kept as config.toml.old
+    Reset,
 }
 
 #[derive(Subcommand)]
@@ -167,6 +192,7 @@ enum SkillCmd {
 enum State {
     On,
     Off,
+    Status,
 }
 
 #[derive(Args)]
@@ -253,9 +279,7 @@ fn new_secret(prompt: &str) -> Result<Zeroizing<String>> {
 
 fn new_master() -> Result<Zeroizing<String>> {
     let p = new_secret("New master password")?;
-    if p.chars().count() < 10 {
-        bail!("use at least 10 characters; four or more random words work well");
-    }
+    vault::check_master(&p)?;
     Ok(p)
 }
 
@@ -349,6 +373,43 @@ fn table(entries: &[Info]) -> Result<()> {
         print(line.trim_end())?;
     }
     Ok(())
+}
+
+fn configure(action: Option<ConfigCmd>) -> Result<()> {
+    match action {
+        None => print(toml::to_string_pretty(&Config::load()?)?.trim_end()),
+        Some(ConfigCmd::Get { name }) => print(&Config::load()?.get(&name)?),
+        Some(ConfigCmd::Set { name, mut value }) => {
+            if name == "vault" && !value.is_empty() && !value.starts_with("~/") {
+                // The app runs in another folder.
+                value = std::path::absolute(&value)?.to_str().context("the path is not valid text")?.into();
+            }
+            match agent::ask(&Ask::Set(name.clone(), value.clone()))? {
+                Some(_) => Ok(()),
+                None => Config::save(&name, &value),
+            }
+        }
+        Some(ConfigCmd::Edit) => {
+            let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "/usr/bin/open -W -t".into());
+            // Through the shell, because the variable can contain options.
+            let ok = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(config::file()?).status()?.success();
+            if !ok {
+                bail!("the editor reported an error");
+            }
+            Config::load()?;
+            if agent::ask(&Ask::Locked)?.is_some() {
+                eprintln!("Restart Klid to use the changes: klid stop && klid start");
+            }
+            Ok(())
+        }
+        Some(ConfigCmd::Path) => print(&config::file()?.display().to_string()),
+        Some(ConfigCmd::Reset) => {
+            if agent::ask(&Ask::Reset)?.is_none() {
+                config::reset()?;
+            }
+            print(&format!("The old settings are in {}", config::path()?.with_extension("toml.old").display()))
+        }
+    }
 }
 
 pub fn main() -> Result<()> {
@@ -457,6 +518,7 @@ pub fn main() -> Result<()> {
         }
         Cmd::Lock => drop(app(Ask::Lock)?),
         Cmd::Open => drop(app(Ask::Show)?),
+        Cmd::Settings => drop(app(Ask::Settings)?),
         Cmd::Status { json } => {
             let state = agent::ask(&Ask::Locked)?;
             if json {
@@ -471,14 +533,9 @@ pub fn main() -> Result<()> {
             })?;
             print(&format!("Vault: {}", Config::load()?.vault_path()?.display()))?;
         }
+        Cmd::Login { state: State::Status } => print(if login::enabled() { "on" } else { "off" })?,
         Cmd::Login { state } => login::set(matches!(state, State::On))?,
-        Cmd::Config => {
-            let path = config::path()?;
-            if !path.exists() {
-                std::fs::write(&path, config::DEFAULT)?;
-            }
-            print(&path.display().to_string())?;
-        }
+        Cmd::Config { action } => configure(action)?,
         Cmd::Skill { action: None } => print(skill::TEXT.trim_end())?,
         Cmd::Skill { action: Some(SkillCmd::Install { to, copy }) } => {
             for p in skill::install(to, copy)? {

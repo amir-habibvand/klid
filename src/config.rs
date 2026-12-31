@@ -1,12 +1,14 @@
 //! Settings and file locations.
-use anyhow::{Context, Result};
-use serde::Deserialize;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
 };
+use toml_edit::{DocumentMut, value};
 
-pub const DEFAULT: &str = r#"# Klid settings. Restart Klid after a change: klid stop && klid start
+pub const DEFAULT: &str = r#"# Klid settings. You can also change them in the app, where they apply immediately.
+# Restart Klid after a change in this file: klid stop && klid start
 
 # The vault, in KeePass format (KDBX 4). Leave it out to use vault.kdbx in this folder.
 # vault = "~/Documents/passwords.kdbx"
@@ -25,7 +27,7 @@ lock_after = 10
 approve = true
 "#;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub vault: Option<String>,
@@ -60,7 +62,92 @@ pub fn path() -> Result<PathBuf> {
     Ok(data_dir()?.join("config.toml"))
 }
 
+/// Creates the settings file if there is none.
+pub fn file() -> Result<PathBuf> {
+    let path = path()?;
+    if !path.exists() {
+        std::fs::write(&path, DEFAULT)?;
+    }
+    Ok(path)
+}
+
+fn set_in(doc: &mut DocumentMut, key: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    let mut new = match key {
+        // Back to the vault in Klid's folder.
+        "vault" if text.is_empty() => {
+            doc.remove(key);
+            return Ok(());
+        }
+        "vault" => value(text),
+        "hotkey" => {
+            text.parse::<global_hotkey::hotkey::HotKey>().with_context(|| format!("{text:?} is not a hotkey"))?;
+            value(text)
+        }
+        "clear_after" | "lock_after" => value(i64::from(text.parse::<u32>().with_context(|| format!("{text:?} is not a whole number"))?)),
+        "approve" => value(text.parse::<bool>()?),
+        _ => bail!("there is no setting named {key:?}"),
+    };
+    match doc.get_mut(key) {
+        Some(old) => {
+            // Keeps the comments.
+            if let (Some(o), Some(n)) = (old.as_value(), new.as_value_mut()) {
+                *n.decor_mut() = o.decor().clone();
+            }
+            *old = new;
+        }
+        None => drop(doc.insert(key, new)),
+    }
+    Ok(())
+}
+
+/// Puts the default settings back, except for the vault's location, and returns where the old file was saved.
+pub fn reset() -> Result<PathBuf> {
+    let path = file()?;
+    let vault = Config::load().ok().and_then(|c| c.vault);
+    let old = path.with_extension("toml.old");
+    std::fs::copy(&path, &old)?;
+    let mut doc: DocumentMut = DEFAULT.parse()?;
+    if let Some(v) = vault {
+        set_in(&mut doc, "vault", &v)?;
+    }
+    std::fs::write(path.canonicalize()?, doc.to_string())?;
+    Ok(old)
+}
+
 impl Config {
+    /// One setting as text.
+    pub fn get(&self, key: &str) -> Result<String> {
+        if key == "vault" {
+            return Ok(self.vault_path()?.display().to_string());
+        }
+        match toml::Table::try_from(self)?.get(key) {
+            Some(toml::Value::String(s)) => Ok(s.clone()),
+            Some(v) => Ok(v.to_string()),
+            None => bail!("there is no setting named {key:?}"),
+        }
+    }
+
+    /// These settings with one of them changed.
+    pub fn with(&self, key: &str, text: &str) -> Result<Config> {
+        let mut doc: DocumentMut = toml::to_string(self)?.parse()?;
+        set_in(&mut doc, key, text)?;
+        Ok(toml::from_str(&doc.to_string())?)
+    }
+
+    /// Changes one setting in the file, and keeps the rest as it is.
+    pub fn save(key: &str, text: &str) -> Result<()> {
+        // Follows a link, for people who keep their settings in another folder.
+        let path = file()?.canonicalize()?;
+        let mut doc: DocumentMut = std::fs::read_to_string(&path)?.parse().with_context(|| format!("cannot read {}", path.display()))?;
+        set_in(&mut doc, key, text)?;
+        let new = doc.to_string();
+        toml::from_str::<Config>(&new).with_context(|| format!("cannot read {}", path.display()))?;
+        let temp = path.with_extension("toml.new");
+        std::fs::write(&temp, new)?;
+        Ok(std::fs::rename(&temp, &path)?)
+    }
+
     pub fn load() -> Result<Config> {
         let path = path()?;
         match std::fs::read_to_string(&path) {
@@ -90,5 +177,22 @@ mod tests {
         let (a, b): (Config, _) = (toml::from_str(DEFAULT).unwrap(), Config::default());
         assert_eq!((a.vault, a.hotkey, a.clear_after, a.lock_after, a.approve), (b.vault, b.hotkey, b.clear_after, b.lock_after, b.approve));
         assert!(toml::from_str::<Config>("clear_afte = 3").is_err());
+    }
+
+    #[test]
+    fn changes_one_setting_and_keeps_comments() {
+        let mut doc: DocumentMut = DEFAULT.parse().unwrap();
+        for (k, v) in [("clear_after", "5"), ("approve", "false"), ("hotkey", "ctrl+alt+k"), ("vault", "~/a b.kdbx")] {
+            set_in(&mut doc, k, v).unwrap();
+        }
+        let text = doc.to_string();
+        let c: Config = toml::from_str(&text).unwrap();
+        assert_eq!((c.clear_after, c.approve, c.hotkey.as_str(), c.vault.as_deref()), (5, false, "ctrl+alt+k", Some("~/a b.kdbx")));
+        assert_eq!(text.matches('#').count(), DEFAULT.matches('#').count(), "{text}");
+        assert_eq!(c.with("vault", "").unwrap().vault, None);
+        assert_eq!(c.with("lock_after", "0").unwrap().clear_after, 5);
+        for (k, v) in [("clear_after", "-1"), ("clear_after", "soon"), ("approve", "maybe"), ("hotkey", "ctrl+nope"), ("nope", "1")] {
+            assert!(c.with(k, v).is_err(), "{k} = {v}");
+        }
     }
 }

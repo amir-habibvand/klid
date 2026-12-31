@@ -74,6 +74,14 @@ pub enum Reply {
     Text(String),
 }
 
+/// Whether a new master password is long enough.
+pub fn check_master(password: &str) -> Result<()> {
+    if password.chars().count() < 10 {
+        bail!("use at least 10 characters; four or more random words work well");
+    }
+    Ok(())
+}
+
 fn key(password: &str) -> DatabaseKey {
     DatabaseKey::new().with_password(password)
 }
