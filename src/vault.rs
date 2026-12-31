@@ -287,8 +287,11 @@ impl Vault {
         found.into_iter().map(|f| f.1).collect()
     }
 
-    /// The one entry that a query means. Guessing could hand out the wrong password.
+    /// The one entry that a query or an id means. Guessing could hand out the wrong password.
     fn find(&self, query: &str) -> Result<Info> {
+        if let Some(i) = self.list("").into_iter().find(|i| i.id == query.trim()) {
+            return Ok(i);
+        }
         let mut all = self.list(query);
         let exact = all.iter().filter(|i| rank(i, query) == Some(0)).count();
         if query.trim().is_empty() || all.is_empty() {

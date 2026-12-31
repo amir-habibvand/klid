@@ -1,17 +1,19 @@
 //! The command line.
 use crate::{
-    agent::{self, Answer, Ask},
+    agent::{self, Answer, Ask, Refusal},
     clipboard, config::{self, Config}, generate, login,
     vault::{Field, Info, Reply, Request, Values, Vault},
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use std::io::{IsTerminal, Write};
+use std::{io::{IsTerminal, Write}, os::unix::process::CommandExt};
 use zeroize::Zeroizing;
 
 /// A keyboard-first password manager.
 ///
-/// Entries are found by any words from their title, user name, URL or group.
+/// Entries are found by any words from their title, user name, URL or group, or by their id.
+///
+/// Exit codes: 3 if the vault is locked, 4 if the request was denied in Klid's window, 1 for other errors.
 #[derive(Parser)]
 #[command(name = "klid", version)]
 struct Cli {
@@ -60,6 +62,21 @@ enum Cmd {
     Show {
         #[arg(required = true)]
         query: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command with passwords in its environment, without printing them
+    ///
+    /// For example: klid run --env GITHUB_TOKEN=github -- gh repo list
+    Run {
+        /// Set a variable to the password of an entry
+        #[arg(short, long, value_name = "NAME=ENTRY", required_unless_present = "env_otp")]
+        env: Vec<String>,
+        /// Set a variable to the one-time code of an entry
+        #[arg(long, value_name = "NAME=ENTRY")]
+        env_otp: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
     },
     /// Change an entry
     Edit {
@@ -100,7 +117,10 @@ enum Cmd {
     /// Open the search window of the running app
     Open,
     /// Show whether Klid is running and unlocked
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     /// Start Klid when you log in
     Login { state: State },
     /// Print the path of the settings file, creating it if needed
@@ -183,6 +203,17 @@ fn secret(prompt: &str) -> Result<Zeroizing<String>> {
     Ok(text)
 }
 
+/// Reads the master password. Without a terminal and without input, nobody is there to give it.
+fn master() -> Result<Zeroizing<String>> {
+    secret("Master password").map_err(|e| if std::io::stdin().is_terminal() { e } else { Refusal::Locked.into() })
+}
+
+/// Splits `NAME=ENTRY`.
+fn variable(text: &str) -> Result<(&str, &str)> {
+    let ok = |n: &str| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && n.starts_with(|c: char| !c.is_ascii_digit());
+    text.split_once('=').filter(|(n, q)| ok(n) && !q.trim().is_empty()).with_context(|| format!("{text:?} is not in the form NAME=ENTRY"))
+}
+
 fn new_secret(prompt: &str) -> Result<Zeroizing<String>> {
     let first = secret(prompt)?;
     if std::io::stdin().is_terminal() && secret("The same again")? != first {
@@ -210,7 +241,7 @@ impl Session {
         match agent::ask(&Ask::Locked)? {
             Some(Answer::Locked(false)) => Ok(Session::App),
             Some(_) => {
-                agent::ask(&Ask::Unlock(secret("Master password")?.to_string()))?;
+                agent::ask(&Ask::Unlock(master()?.to_string()))?;
                 Ok(Session::App)
             }
             None => Ok(Session::Here(Box::new(open_here()?))),
@@ -247,7 +278,7 @@ fn open_here() -> Result<Vault> {
     if !path.exists() {
         bail!("there is no vault at {}; create one with `klid init`", path.display());
     }
-    Vault::open(&path, secret("Master password")?)
+    Vault::open(&path, master()?)
 }
 
 /// Asks the running app, or fails if it is not running.
@@ -335,8 +366,23 @@ pub fn main() -> Result<()> {
         }
         Cmd::Get { query, field } => print(&Session::open()?.text(Request::Get(query.join(" "), field.field().0))?)?,
         Cmd::Otp { query } => print(&Session::open()?.text(Request::Get(query.join(" "), Field::Otp))?)?,
-        Cmd::Show { query } => {
+        Cmd::Run { env, env_otp, command } => {
+            let all = env.iter().map(|e| (e, Field::Password)).chain(env_otp.iter().map(|e| (e, Field::Otp)));
+            let all = all.map(|(e, field)| Ok((variable(e)?, field))).collect::<Result<Vec<_>>>()?;
+            let mut s = Session::open()?;
+            let mut c = std::process::Command::new(&command[0]);
+            c.args(&command[1..]);
+            for ((name, query), field) in all {
+                c.env(name, s.text(Request::Get(query.into(), field))?.as_str());
+            }
+            // The command takes the place of this process, with its input, output, signals and exit code.
+            return Err(c.exec()).with_context(|| format!("cannot run {:?}", command[0]));
+        }
+        Cmd::Show { query, json } => {
             let i = Session::open()?.entry(Request::Show(query.join(" ")))?;
+            if json {
+                return print(&serde_json::to_string_pretty(&i)?);
+            }
             let otp = if i.otp { "yes" } else { "" }.to_string();
             for (name, value) in [("Title", &i.title), ("User", &i.username), ("URL", &i.url), ("Group", &i.group), ("Codes", &otp), ("Notes", &i.notes)] {
                 if !value.is_empty() {
@@ -377,13 +423,19 @@ pub fn main() -> Result<()> {
         Cmd::Stop => drop(app(Ask::Quit)?),
         Cmd::Unlock => {
             if let Answer::Locked(true) = app(Ask::Locked)? {
-                app(Ask::Unlock(secret("Master password")?.to_string()))?;
+                app(Ask::Unlock(master()?.to_string()))?;
             }
         }
         Cmd::Lock => drop(app(Ask::Lock)?),
         Cmd::Open => drop(app(Ask::Show)?),
-        Cmd::Status => {
-            print(match agent::ask(&Ask::Locked)? {
+        Cmd::Status { json } => {
+            let state = agent::ask(&Ask::Locked)?;
+            if json {
+                let locked = !matches!(state, Some(Answer::Locked(false)));
+                let vault = Config::load()?.vault_path()?;
+                return print(&serde_json::to_string_pretty(&serde_json::json!({ "running": state.is_some(), "locked": locked, "vault": vault }))?);
+            }
+            print(match state {
                 Some(Answer::Locked(false)) => "Running, unlocked",
                 Some(_) => "Running, locked",
                 None => "Not running",

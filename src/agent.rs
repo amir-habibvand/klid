@@ -1,10 +1,10 @@
 //! Keeps the vault unlocked in the running app, and answers the command line over a socket.
 //!
-//! The socket is in a folder that only the user can open. As with ssh-agent, any program
-//! of the same user can ask for passwords while the vault is unlocked.
+//! The socket is in a folder that only the user can open. Any program of the same user can
+//! ask for passwords while the vault is unlocked, so the app asks the user before it answers.
 use crate::{
     config::{self, Config},
-    vault::{Reply, Request, Vault},
+    vault::{Field, Info, Reply, Request, Vault},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::{fd::AsRawFd, unix::net::{UnixListener, UnixStream}},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, mpsc::Sender},
+    sync::{Arc, Mutex, MutexGuard, mpsc::{Sender, channel}},
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -35,23 +35,62 @@ pub enum Answer {
     Locked(bool),
     Done,
     Error(String),
+    Refused(Refusal),
 }
+
+/// Reasons to stop that only the user can change. Each has an exit code of its own, for scripts and AI agents.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Refusal {
+    Locked,
+    Denied,
+}
+
+impl Refusal {
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Refusal::Locked => 3,
+            Refusal::Denied => 4,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Refusal::Locked => "the vault is locked; its owner can unlock it in a terminal with `klid start` and then `klid unlock`",
+            Refusal::Denied => "the request was denied, or not answered in time, in Klid's window",
+        })
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// What the agent asks of the app's main thread.
 pub enum Event {
     Show,
     Quit,
+    Approve(Box<Approval>),
+}
+
+/// Something that the user has to allow first.
+pub struct Approval {
+    pub action: &'static str,
+    pub entry: Info,
+    /// What is asking, as far as macOS can tell. A program can disguise itself, so this is only a hint.
+    pub from: String,
+    pub answer: Sender<bool>,
 }
 
 pub struct Agent {
     path: PathBuf,
+    approve: bool,
     vault: Mutex<Option<Vault>>,
     used: Mutex<Instant>,
 }
 
 impl Agent {
     pub fn new(config: &Config) -> Result<Agent> {
-        Ok(Agent { path: config.vault_path()?, vault: Mutex::new(None), used: Mutex::new(Instant::now()) })
+        Ok(Agent { path: config.vault_path()?, approve: config.approve, vault: Mutex::new(None), used: Mutex::new(Instant::now()) })
     }
 
     fn vault(&self) -> MutexGuard<'_, Option<Vault>> {
@@ -97,7 +136,7 @@ impl Agent {
 
     pub fn run(&self, request: Request) -> Result<Reply> {
         let mut guard = self.vault();
-        let vault = guard.as_mut().context("the vault is locked")?;
+        let vault = guard.as_mut().ok_or(Refusal::Locked)?;
         self.touch();
         let out = vault.run(request);
         if out.as_ref().is_err_and(|e| e.to_string() == "wrong master password") {
@@ -107,10 +146,40 @@ impl Agent {
         out
     }
 
-    fn answer(&self, ask: Ask, events: &Sender<Event>) -> Answer {
-        let done = |r: Result<()>| r.map_or_else(|e| Answer::Error(format!("{e:#}")), |_| Answer::Done);
+    /// Asks the user about requests that reveal, change or delete something. Changes count, because
+    /// a program could otherwise give an entry the title of another one and then ask for that.
+    /// The returned request names the approved entry by its id, so that it cannot become another one.
+    fn approved(&self, request: Request, events: &Sender<Event>, from: impl FnOnce() -> String) -> Result<Request> {
+        let (query, action) = match &request {
+            Request::Get(q, Field::Password) | Request::GetId(q, Field::Password) => (q, "read the password of"),
+            Request::Get(q, Field::Otp) | Request::GetId(q, Field::Otp) => (q, "read a one-time code of"),
+            Request::Edit(q, _) => (q, "change"),
+            Request::Remove(q) => (q, "delete"),
+            _ => return Ok(request),
+        };
+        if !self.approve {
+            return Ok(request);
+        }
+        let Reply::Entry(entry) = self.run(Request::Show(query.clone()))? else { bail!("unexpected answer") };
+        let id = entry.id.clone();
+        let (answer, answered) = channel();
+        events.send(Event::Approve(Box::new(Approval { action, entry, from: from(), answer }))).map_err(|e| anyhow!("{e}"))?;
+        if !answered.recv().unwrap_or(false) {
+            return Err(Refusal::Denied.into());
+        }
+        Ok(match request {
+            Request::Get(_, f) | Request::GetId(_, f) => Request::GetId(id, f),
+            Request::Edit(_, v) => Request::Edit(id, v),
+            Request::Remove(_) => Request::Remove(id),
+            r => r,
+        })
+    }
+
+    fn answer(&self, ask: Ask, events: &Sender<Event>, from: impl FnOnce() -> String) -> Answer {
+        let failed = |e: anyhow::Error| e.downcast_ref().map_or_else(|| Answer::Error(format!("{e:#}")), |r| Answer::Refused(*r));
+        let done = |r: Result<()>| r.map_or_else(failed, |_| Answer::Done);
         match ask {
-            Ask::Run(r) => self.run(r).map_or_else(|e| Answer::Error(format!("{e:#}")), Answer::Reply),
+            Ask::Run(r) => self.approved(r, events, from).and_then(|r| self.run(r)).map_or_else(failed, Answer::Reply),
             Ask::Unlock(p) => done(self.unlock(Zeroizing::new(p))),
             Ask::Lock => {
                 self.lock();
@@ -148,7 +217,39 @@ fn serve(agent: &Agent, events: &Sender<Event>, mut stream: UnixStream) -> Resul
     }
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let ask = receive(&stream)?;
-    send(&mut stream, &agent.answer(ask, events))
+    let peer = peer(&stream);
+    send(&mut stream, &agent.answer(ask, events, || peer.map(describe).unwrap_or_default()))
+}
+
+/// The process at the other end.
+fn peer(stream: &UnixStream) -> Option<u32> {
+    let (mut pid, mut size): (libc::pid_t, _) = (0, size_of::<libc::pid_t>() as libc::socklen_t);
+    let done = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut size) };
+    u32::try_from(pid).ok().filter(|p| done == 0 && *p > 0)
+}
+
+/// The command line of a process, and the programs that started it.
+fn describe(pid: u32) -> String {
+    let ps = |pid: u32, what: &str| -> Option<String> {
+        let out = std::process::Command::new("/bin/ps").args(["-ww", "-o", what, "-p", &pid.to_string()]).output().ok()?;
+        let text: String = String::from_utf8_lossy(&out.stdout).trim().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        (!text.is_empty()).then_some(text)
+    };
+    let command = ps(pid, "command=").unwrap_or_default();
+    let short: String = command.chars().take(300).collect();
+    let mut text = format!("Command: {short}{}", if short.len() < command.len() { "…" } else { "" });
+    let (mut at, mut parents) = (pid, vec![]);
+    while parents.len() < 8 {
+        // launchd, number 1, starts everything.
+        let Some(parent) = ps(at, "ppid=").and_then(|p| p.parse().ok()).filter(|p| *p > 1) else { break };
+        let Some(name) = ps(parent, "comm=") else { break };
+        parents.push(name.rsplit('/').next().unwrap_or(&name).trim_start_matches('-').to_string());
+        at = parent;
+    }
+    if !parents.is_empty() {
+        text += &format!("\nStarted by: {}", parents.join(" ← "));
+    }
+    text
 }
 
 fn send(stream: &mut UnixStream, message: &impl Serialize) -> Result<()> {
@@ -171,6 +272,7 @@ pub fn ask(ask: &Ask) -> Result<Option<Answer>> {
     send(&mut stream, ask)?;
     match receive(&stream).context("Klid did not answer")? {
         Answer::Error(e) => bail!(e),
+        Answer::Refused(r) => Err(r.into()),
         a => Ok(Some(a)),
     }
 }

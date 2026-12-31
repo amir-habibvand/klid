@@ -1,6 +1,6 @@
 //! Builds the search window. Behavior lives in mod.rs.
 use super::Delegate;
-use crate::vault::Info;
+use crate::{agent::Approval, vault::Info};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::ProtocolObject, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
@@ -137,6 +137,25 @@ pub fn build(mtm: MainThreadMarker, app: &Delegate) -> Ui {
         back.addSubview(&line);
     }
     Ui { panel, search, password, table, status }
+}
+
+/// Asks whether a program may do something. Return denies, so that typing in another app cannot allow it.
+pub fn question(mtm: MainThreadMarker, a: &Approval) -> Retained<NSAlert> {
+    let alert = NSAlert::new(mtm);
+    let one_line = |s: &str| -> String { s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(100).collect() };
+    let user = if a.entry.username.is_empty() { String::new() } else { format!(" ({})", one_line(&a.entry.username)) };
+    alert.setMessageText(&NSString::from_str(&format!("Allow a program to {} “{}”{user}?", a.action, one_line(&a.entry.title))));
+    alert.setInformativeText(&NSString::from_str(&format!("{}\n\nReturn denies, ⌘Y allows.", a.from)));
+    let deny = alert.addButtonWithTitle(ns_string!("Deny"));
+    let allow = alert.addButtonWithTitle(ns_string!("Allow Once"));
+    allow.setKeyEquivalent(ns_string!("y"));
+    allow.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    // Or else the space bar would press it.
+    allow.setRefusesFirstResponder(true);
+    alert.layout();
+    alert.window().setInitialFirstResponder(Some(&deny));
+    alert.window().setLevel(NSPopUpMenuWindowLevel);
+    alert
 }
 
 /// A URL without the parts that say little.

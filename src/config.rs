@@ -19,6 +19,10 @@ clear_after = 30
 
 # Minutes without use until the vault locks. 0 means only when the screen locks or the Mac sleeps.
 lock_after = 10
+
+# Ask in a window before a program, such as an AI agent or `klid get`, reads a password or
+# one-time code from the unlocked vault, or changes or deletes an entry. The search window never asks.
+approve = true
 "#;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -28,11 +32,12 @@ pub struct Config {
     pub hotkey: String,
     pub clear_after: u64,
     pub lock_after: u64,
+    pub approve: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { vault: None, hotkey: "ctrl+shift+KeyK".into(), clear_after: 30, lock_after: 10 }
+        Config { vault: None, hotkey: "ctrl+shift+KeyK".into(), clear_after: 30, lock_after: 10, approve: true }
     }
 }
 
@@ -83,7 +88,7 @@ mod tests {
     #[test]
     fn default_file_matches_defaults() {
         let (a, b): (Config, _) = (toml::from_str(DEFAULT).unwrap(), Config::default());
-        assert_eq!((a.vault, a.hotkey, a.clear_after, a.lock_after), (b.vault, b.hotkey, b.clear_after, b.lock_after));
+        assert_eq!((a.vault, a.hotkey, a.clear_after, a.lock_after, a.approve), (b.vault, b.hotkey, b.clear_after, b.lock_after, b.approve));
         assert!(toml::from_str::<Config>("clear_afte = 3").is_err());
     }
 }

@@ -33,6 +33,7 @@ klid copy github          # cleared from the clipboard after 30 seconds
 klid copy github --user
 klid copy github --otp
 klid get github           # prints it, for scripts
+klid run --env GITHUB_TOKEN=github -- gh repo list   # hands it to a command without printing it
 klid edit github --password
 klid edit github --otp    # asks for the secret or otpauth:// link
 klid rm github            # moves it to the recycle bin
@@ -41,9 +42,18 @@ klid passwd               # changes the master password
 klid --help
 ```
 
-Any words from the title, user name, URL or group find an entry. If several match, Klid lists them instead of guessing.
+Any words from the title, user name, URL or group find an entry, and so does its id from `klid ls --json`. If several match, Klid lists them instead of guessing.
 
 While the app runs, it keeps the vault unlocked, so commands don't ask for the master password each time. Without the app, every command asks. When the input is not a terminal, secrets are read from it, one per line, with the master password first.
+
+## Scripts and AI agents
+
+This section describes the code in this repository. Version 0.1.0 has no approvals and no `klid run`.
+
+- While the app holds the vault unlocked, it opens a window before a program reads a password or one-time code, or changes or deletes an entry. The window shows the entry, the command and what started it. <kbd>⌘Y</kbd> allows it once, <kbd>↩</kbd> denies it, and no answer within a minute counts as no. Your own `klid get` and `klid copy` ask too, because Klid cannot tell who typed them.
+- `klid run` puts passwords (`--env`) and one-time codes (`--env-otp`) into the environment of one command, so they stay out of the output. The command itself can still print them, so read it before you allow it.
+- `klid ls`, `klid show` and `klid status` accept `--json`. Lists include notes, so don't keep secrets there.
+- The exit code is 3 if the vault is locked and 4 if you denied the request.
 
 ## Keys
 
@@ -57,7 +67,7 @@ While the app runs, it keeps the vault unlocked, so commands don't ask for the m
 
 ## Settings
 
-`klid config` prints the path of the settings file: the vault's location, the hotkey, and the times until the clipboard is cleared and the vault locks. To use an existing KeePass file, set `vault` there.
+`klid config` prints the path of the settings file: the vault's location, the hotkey, the times until the clipboard is cleared and the vault locks, and whether programs need your approval. To use an existing KeePass file, set `vault` there.
 
 ## Security
 
@@ -65,7 +75,7 @@ While the app runs, it keeps the vault unlocked, so commands don't ask for the m
 - Every save is read back and compared before it replaces the vault, and the previous version stays next to it as `.bak`.
 - The vault locks after 10 minutes without use, when the screen locks, and when the Mac sleeps.
 - Copies are marked confidential, so clipboard managers such as [Pst](https://github.com/amir-habibvand/pst) skip them, and stay off your other devices.
-- **While the vault is unlocked, any program running as you can ask for passwords**, as with `ssh-agent`. Quit the app or lock the vault to prevent that.
+- **While the vault is unlocked, any program running as you can ask for passwords**, and you decide in a window. This stops careless programs, not determined malware: a program can disguise its name, change Klid's settings file, or click for you if macOS allows it to control your Mac. Lock the vault when you don't need it.
 - Secrets are wiped from memory where possible, but not everywhere.
 - Klid makes no network connections.
 - Found a security problem? See [SECURITY.md](SECURITY.md).

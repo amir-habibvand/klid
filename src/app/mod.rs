@@ -2,7 +2,7 @@
 mod ui;
 
 use crate::{
-    agent::{self, Agent, Event},
+    agent::{self, Agent, Approval, Event},
     clipboard, config::{self, Config}, login,
     vault::{Field, Info, Reply, Request},
 };
@@ -17,9 +17,11 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::*;
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
+    collections::VecDeque,
     fs::File,
     sync::{Arc, mpsc::{Receiver, channel}},
+    time::{Duration, Instant},
 };
 use ui::Ui;
 use zeroize::Zeroizing;
@@ -27,6 +29,8 @@ use zeroize::Zeroizing;
 const KEYS: &str = "↩ copy password   ⌘U user name   ⌘T one-time code   ⌘O open site   ⌘L lock";
 const LOCKED: &str = "Locked. Type the master password and press ↩.";
 const POLL: f64 = 0.3;
+/// Seconds until a question that nobody answers counts as denied.
+const PATIENCE: u64 = 60;
 
 pub struct State {
     agent: Arc<Agent>,
@@ -36,6 +40,9 @@ pub struct State {
     status_item: OnceCell<Retained<NSStatusItem>>,
     hotkeys: OnceCell<GlobalHotKeyManager>,
     events: Receiver<Event>,
+    approvals: RefCell<VecDeque<Box<Approval>>>,
+    /// When the open question expires. `None` means that none is open.
+    asking: Cell<Option<Instant>>,
     _lock: File,
 }
 
@@ -122,6 +129,11 @@ define_class!(
             self.finish_unlock();
         }
 
+        #[unsafe(method(askNext:))]
+        fn ask_next_(&self, _o: Option<&AnyObject>) {
+            self.ask_next();
+        }
+
         #[cfg(debug_assertions)]
         #[unsafe(method(capture:))]
         fn capture_(&self, _o: Option<&AnyObject>) {
@@ -182,6 +194,8 @@ pub fn run() -> Result<()> {
         status_item: OnceCell::new(),
         hotkeys: OnceCell::new(),
         events,
+        approvals: RefCell::default(),
+        asking: Cell::new(None),
         _lock: lock,
     };
     let this = Delegate::alloc(mtm).set_ivars(state);
@@ -249,9 +263,24 @@ impl Delegate {
             match e {
                 Event::Show => self.show(),
                 Event::Quit => self.quit(),
+                Event::Approve(a) => s.approvals.borrow_mut().push_back(a),
             }
         }
         s.agent.lock_if_idle(s.config.lock_after);
+        #[cfg(debug_assertions)]
+        if std::env::var("KLID_APPROVE").is_ok_and(|v| v == "space") {
+            self.press_space();
+        }
+        match s.asking.get() {
+            // This also runs while a question is open.
+            Some(end) if Instant::now() > end || s.agent.locked() => self.stop_asking(),
+            None if !s.approvals.borrow().is_empty() => {
+                s.asking.set(Some(Instant::now() + patience()));
+                // Not from here, because the timer has to go on while the question is open.
+                self.later(sel!(askNext:), 0.0);
+            }
+            _ => {}
+        }
         // The command line can lock and unlock too.
         if self.ui().panel.isVisible() && s.agent.locked() == self.ui().password.isHidden() {
             self.reset();
@@ -261,6 +290,63 @@ impl Delegate {
     fn quit(&self) {
         self.ivars().agent.lock();
         NSApplication::sharedApplication(self.mtm()).terminate(None);
+    }
+
+    // ---- approval ----
+
+    fn ask_next(&self) {
+        let s = self.ivars();
+        let next = s.approvals.borrow_mut().pop_front();
+        if let Some(a) = next {
+            let allowed = self.allows(&a);
+            // The program may have given up.
+            let _ = a.answer.send(allowed);
+        }
+        s.asking.set(None);
+    }
+
+    fn allows(&self, a: &Approval) -> bool {
+        #[cfg(debug_assertions)]
+        match std::env::var("KLID_APPROVE").as_deref() {
+            Ok("allow") => return true,
+            Ok("deny") => return false,
+            _ => {}
+        }
+        let alert = ui::question(self.mtm(), a);
+        // Without this, the keys would go to another app.
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+        self.ivars().asking.set(Some(Instant::now() + patience()));
+        alert.runModal() == NSAlertSecondButtonReturn
+    }
+
+    /// Presses the space bar in the open question, as someone typing in another app might.
+    #[cfg(debug_assertions)]
+    fn press_space(&self) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        let Some(w) = app.modalWindow() else { return };
+        for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            let e = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, w.windowNumber(), None, ns_string!(" "), ns_string!(" "), false, 49,
+            );
+            app.postEvent_atStart(&e.unwrap(), false);
+        }
+    }
+
+    /// Closes the open question, which counts as denied.
+    fn stop_asking(&self) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        if app.modalWindow().is_none() {
+            return;
+        }
+        app.stopModalWithCode(NSModalResponseCancel);
+        // The question notices only when an event arrives.
+        let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, 0, None, 0, 0, 0,
+        );
+        if let Some(e) = wake {
+            app.postEvent_atStart(&e, true);
+        }
     }
 
     // ---- window ----
@@ -551,6 +637,15 @@ impl Delegate {
         std::fs::write(path, png.to_vec()).unwrap();
         std::process::exit(0);
     }
+}
+
+/// How long a question stays open. Tests set `KLID_APPROVE` to a number of seconds.
+fn patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(s) = std::env::var("KLID_APPROVE").ok().and_then(|s| s.parse().ok()) {
+        return Duration::from_secs(s);
+    }
+    Duration::from_secs(PATIENCE)
 }
 
 /// Saves the window as macOS shows it. An app may capture its own windows without permission.
