@@ -4,7 +4,7 @@ Write what changed below "Unreleased". The release workflow turns it into the no
 
 ## Unreleased
 
-- Homebrew installs a ready-made build on macOS 15 and later, so you no longer wait for it to compile.
+- Homebrew installs a ready-made build on Macs with Apple silicon and macOS 15 or later, so you no longer wait for it to compile.
 - **Security:** a copied password is also cleared from the clipboard if Klid was upgraded and not restarted yet. It stayed there before.
 - Copies are marked confidential in the same step, so a clipboard manager can no longer catch one before the mark is there.
 - With a mistake in the settings file, Klid starts with the default settings and says what is wrong. It did not start before.
