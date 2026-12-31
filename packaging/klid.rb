@@ -6,8 +6,8 @@
 class Klid < Formula
   desc "Keyboard-first password manager"
   homepage "https://github.com/amir-habibvand/klid"
-  url "https://github.com/amir-habibvand/klid/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "ccc4bf988dbc6ba0d2254b04f5570dec3be33b0e65a92f8ca7777c5d143bba93"
+  url "https://github.com/amir-habibvand/klid/archive/refs/tags/v0.3.1.tar.gz"
+  sha256 "2fada4338c89f642f5bfb7b2f502d533c1744aa3e60487dda0a3e9f39d9c6fdf"
   license "GPL-3.0-only"
   head "https://github.com/amir-habibvand/klid.git", branch: "main"
 
