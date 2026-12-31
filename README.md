@@ -21,6 +21,8 @@ klid start
 
 `klid init` creates the vault and asks you to choose its master password. You can also do that in the window. Nobody can recover it if you forget it.
 
+Homebrew installs a ready-made build on macOS 15 and later. On macOS 14, it builds Klid from source, which takes a few minutes.
+
 Or build it yourself with Rust and Apple's command line tools: `scripts/bundle.sh`, then move `dist/Klid.app` to Applications.
 
 ## Command line
@@ -81,7 +83,7 @@ This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, 
 
 Press <kbd>⌘,</kbd> in the search window, choose **Settings…** in the menu bar, or run `klid settings`: the hotkey, the vault's location, the times until the clipboard is cleared and the vault locks, and whether programs need your approval. Changes there apply immediately. To use an existing KeePass file, choose it under **Vault**.
 
-`klid config` prints the settings, and `klid config set` changes one of them. The running app asks you first, and then uses it immediately. The settings are in a commented text file, which `klid config edit` opens. Restart Klid after changing the file. That locks the vault, so a program cannot quietly turn off the approvals.
+`klid config` prints the settings, and `klid config set` changes one of them. The running app asks you first, and then uses it immediately. The settings are in a commented text file, which `klid config edit` opens. Restart Klid after changing the file. That locks the vault, so a program cannot quietly turn off the approvals. If the file has a mistake, Klid uses the default settings, with approvals on, and says what is wrong.
 
 ## Security
 
