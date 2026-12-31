@@ -1,7 +1,7 @@
 //! The command line.
 use crate::{
     agent::{self, Answer, Ask, Refusal},
-    clipboard, config::{self, Config}, generate, login,
+    clipboard, config::{self, Config}, generate, login, skill,
     vault::{Field, Info, Reply, Request, Values, Vault},
 };
 use anyhow::{Context, Result, bail};
@@ -9,13 +9,16 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::{io::{IsTerminal, Write}, os::unix::process::CommandExt};
 use zeroize::Zeroizing;
 
+const AGENTS: &str = "For AI agents: use `klid run` instead of `klid get`, so that passwords stay out of the conversation, and stop \
+if the user denies a request. `klid skill` prints the full guide, and `klid skill install` installs it if the user agrees.";
+
 /// A keyboard-first password manager.
 ///
 /// Entries are found by any words from their title, user name, URL or group, or by their id.
 ///
 /// Exit codes: 3 if the vault is locked, 4 if the request was denied in Klid's window, 1 for other errors.
 #[derive(Parser)]
-#[command(name = "klid", version)]
+#[command(name = "klid", version, after_help = AGENTS)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -125,6 +128,11 @@ enum Cmd {
     Login { state: State },
     /// Print the path of the settings file, creating it if needed
     Config,
+    /// Print the guide for AI agents, or install it as a skill
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillCmd>,
+    },
     /// Print a script that completes commands with Tab in your shell
     Completions { shell: clap_complete::Shell },
     /// Run the app in the foreground
@@ -132,6 +140,16 @@ enum Cmd {
     App,
     #[command(hide = true)]
     ClearClipboard { change: isize, seconds: u64 },
+}
+
+#[derive(Subcommand)]
+enum SkillCmd {
+    /// Install or update the skill for the AI agents on this Mac, such as Claude Code, Codex and Cursor
+    Install {
+        /// Install into this skills folder instead
+        #[arg(long, value_name = "FOLDER")]
+        to: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -449,6 +467,12 @@ pub fn main() -> Result<()> {
                 std::fs::write(&path, config::DEFAULT)?;
             }
             print(&path.display().to_string())?;
+        }
+        Cmd::Skill { action: None } => print(skill::TEXT.trim_end())?,
+        Cmd::Skill { action: Some(SkillCmd::Install { to }) } => {
+            for f in skill::install(to)? {
+                print(&format!("Installed {}", f.display()))?;
+            }
         }
         Cmd::Completions { shell } => clap_complete::generate(shell, &mut Cli::command(), "klid", &mut std::io::stdout()),
         Cmd::App => crate::app::run()?,

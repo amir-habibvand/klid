@@ -282,3 +282,33 @@ fn typing_does_not_approve() {
         assert_eq!(exit_code(&k, &["get", "a"]), Some(4));
     });
 }
+
+#[test]
+fn installs_the_skill_for_the_agents_found() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_klid")).args(args).env("HOME", home.path()).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, text) = run(&["skill", "install"]);
+    assert!(!ok && text.contains("no AI agent was found"), "{text}");
+    for agent in [".claude", ".codex", ".copilot"] {
+        std::fs::create_dir(home.path().join(agent)).unwrap();
+    }
+    let (ok, text) = run(&["skill", "install"]);
+    assert!(ok && text.lines().count() == 2, "{text}");
+    let claude = home.path().join(".claude/skills/klid/SKILL.md");
+    let skill = std::fs::read_to_string(&claude).unwrap();
+    assert!(skill.starts_with("---\nname: klid\n"));
+    assert_eq!(skill, std::fs::read_to_string(home.path().join(".agents/skills/klid/SKILL.md")).unwrap());
+    assert_eq!(run(&["skill"]).1.trim(), skill.trim());
+    // An older version is updated. A stranger is not touched.
+    std::fs::write(&claude, format!("{skill}old")).unwrap();
+    assert!(run(&["skill", "install"]).0);
+    assert_eq!(std::fs::read_to_string(&claude).unwrap(), skill);
+    std::fs::write(&claude, "mine").unwrap();
+    assert!(!run(&["skill", "install"]).0);
+    assert_eq!(std::fs::read_to_string(&claude).unwrap(), "mine");
+    let other = home.path().join("other");
+    assert!(run(&["skill", "install", "--to", other.to_str().unwrap()]).0 && other.join("klid/SKILL.md").exists());
+}

@@ -58,10 +58,10 @@ Claude Code, Codex, Cursor and other agents that can run commands can use passwo
 The [skill](skills/klid/SKILL.md) teaches agents to use `klid run`, and to stop when you say no. It uses the open [Agent Skills](https://agentskills.io) format:
 
 ```sh
-npx skills add amir-habibvand/klid -g
+klid skill install
 ```
 
-Without Node.js, copy the folder `skills/klid` to where your agent looks for skills, such as `~/.claude/skills` for Claude Code. The skill only guides agents. The window is what stops them.
+This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, whichever you use. For another agent, add `--to` and its skills folder. Run it again after an upgrade to update the skill. The skill only guides agents. The window is what stops them.
 
 ## Keys
 

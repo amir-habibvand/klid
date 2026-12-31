@@ -5,4 +5,5 @@ pub mod clipboard;
 pub mod config;
 pub mod generate;
 pub mod login;
+pub mod skill;
 pub mod vault;
