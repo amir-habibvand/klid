@@ -11,6 +11,7 @@ rm -rf "$out/Klid.app"
 mkdir -p "$app/MacOS" "$app/Resources"
 cp "${CARGO_TARGET_DIR:-target}/release/klid" "$app/MacOS/Klid"
 cp packaging/Klid.icns "$app/Resources/"
+cp -R skills "$app/Resources/"
 sed "s/@VERSION@/$version/g" packaging/Info.plist > "$app/Info.plist"
 # The hardened runtime stops other programs from reading the unlocked vault in memory.
 # "-" signs without a certificate. Set SIGN_IDENTITY to use a real one.

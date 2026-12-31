@@ -61,7 +61,7 @@ The [skill](skills/klid/SKILL.md) teaches agents to use `klid run`, and to stop 
 klid skill install
 ```
 
-This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, whichever you use. For another agent, add `--to` and its skills folder. Run it again after an upgrade to update the skill. The skill only guides agents. The window is what stops them.
+This installs it for Claude Code, Codex, Cursor, Gemini CLI and GitHub Copilot, whichever you use. For another agent, add `--to` and its skills folder. The skill is a link into the app, so upgrades update it too. `--copy` gives you a copy to change instead. Before you uninstall Klid, run `klid skill remove`. The skill only guides agents. The window is what stops them.
 
 ## Keys
 

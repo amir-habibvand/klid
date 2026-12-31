@@ -144,11 +144,22 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum SkillCmd {
-    /// Install or update the skill for the AI agents on this Mac, such as Claude Code, Codex and Cursor
+    /// Install the skill for the AI agents on this Mac, such as Claude Code, Codex and Cursor
+    ///
+    /// It is a link to the skill in the app, so it is updated together with the app.
     Install {
         /// Install into this skills folder instead
         #[arg(long, value_name = "FOLDER")]
         to: Option<std::path::PathBuf>,
+        /// Write a copy that you can change, and that is not updated
+        #[arg(long)]
+        copy: bool,
+    },
+    /// Remove the skill again
+    Remove {
+        /// Remove it from this skills folder instead
+        #[arg(long, value_name = "FOLDER")]
+        from: Option<std::path::PathBuf>,
     },
 }
 
@@ -469,9 +480,14 @@ pub fn main() -> Result<()> {
             print(&path.display().to_string())?;
         }
         Cmd::Skill { action: None } => print(skill::TEXT.trim_end())?,
-        Cmd::Skill { action: Some(SkillCmd::Install { to }) } => {
-            for f in skill::install(to)? {
-                print(&format!("Installed {}", f.display()))?;
+        Cmd::Skill { action: Some(SkillCmd::Install { to, copy }) } => {
+            for p in skill::install(to, copy)? {
+                print(&format!("Installed {}", p.display()))?;
+            }
+        }
+        Cmd::Skill { action: Some(SkillCmd::Remove { from }) } => {
+            for p in skill::remove(from)? {
+                print(&format!("Removed {}", p.display()))?;
             }
         }
         Cmd::Completions { shell } => clap_complete::generate(shell, &mut Cli::command(), "klid", &mut std::io::stdout()),
