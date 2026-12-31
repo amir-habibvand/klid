@@ -48,12 +48,20 @@ While the app runs, it keeps the vault unlocked, so commands don't ask for the m
 
 ## Scripts and AI agents
 
-This section describes the code in this repository. Version 0.1.0 has no approvals and no `klid run`.
+Claude Code, Codex, Cursor and other agents that can run commands can use passwords from Klid without seeing them, and only when you allow it.
 
 - While the app holds the vault unlocked, it opens a window before a program reads a password or one-time code, or changes or deletes an entry. The window shows the entry, the command and what started it. <kbd>⌘Y</kbd> allows it once, <kbd>↩</kbd> denies it, and no answer within a minute counts as no. Your own `klid get` and `klid copy` ask too, because Klid cannot tell who typed them.
 - `klid run` puts passwords (`--env`) and one-time codes (`--env-otp`) into the environment of one command, so they stay out of the output. The command itself can still print them, so read it before you allow it.
 - `klid ls`, `klid show` and `klid status` accept `--json`. Lists include notes, so don't keep secrets there.
 - The exit code is 3 if the vault is locked and 4 if you denied the request.
+
+The [skill](skills/klid/SKILL.md) teaches agents to use `klid run`, and to stop when you say no. It uses the open [Agent Skills](https://agentskills.io) format:
+
+```sh
+npx skills add amir-habibvand/klid -g
+```
+
+Without Node.js, copy the folder `skills/klid` to where your agent looks for skills, such as `~/.claude/skills` for Claude Code. The skill only guides agents. The window is what stops them.
 
 ## Keys
 
